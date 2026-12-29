@@ -884,35 +884,21 @@ def _build_gemini_web_prefix(
     read_items = _build_gw_read_items(anchors, target_files)
     read_items_json = json.dumps(read_items, ensure_ascii=False, separators=(",", ":")) if read_items else ""
     proj_arg = f"project={json.dumps(proj_label, ensure_ascii=False)}, " if proj_label else ""
-    if not is_followup and (scoped or anchor_lines):
-        repo_hint = str(project_root) if project_root is not None else "."
-        inspect_call = (
-            f"project_inspect({proj_arg}read_items={read_items_json})"
-            if read_items_json
-            else f"project_inspect({proj_arg}read_items=... / read_symbols=...)"
-        )
+    if scoped or anchor_lines or is_followup:
+        label = "续聊复核" if is_followup else "工具快路径"
+        repo = json.dumps(str(project_root or "."), ensure_ascii=False)
+        inspect_call = f"project_inspect({proj_arg}read_items={read_items_json})" if read_items_json else "project_inspect"
+        tail = "按需补查上下文，勿凭记忆拒答。" if is_followup else "按需补查上下文。"
         gw_lines.append(
-            f'工具快路径（一次探完，禁止先调 file_access_scope）：首轮同一轮并行调用 '
-            f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} '
-            "一次性拿齐改动与全部锚点代码，禁止按文件拆分多次零散读取；仅当发现锚点外缺少关键调用方时再补 1 次 project_inspect。"
-        )
-    elif is_followup:
-        repo_hint = str(project_root) if project_root is not None else "."
-        inspect_call = (
-            f"project_inspect({proj_arg}read_items={read_items_json})"
-            if read_items_json
-            else (f"project_inspect({proj_arg.rstrip(', ')})" if proj_arg else "project_inspect")
-        )
-        gw_lines.append(
-            f'续聊复核（禁止调 file_access_scope）：请同一轮并行调用 '
-            f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} 查看最新代码，勿凭记忆拒答。'
+            f'{label}：按工具可见性与实际需要选择读取方式。查看改动可用 git_read(action="diff", repo_path={repo})，'
+            f"核实代码可用 {inspect_call}，{tail}"
         )
     if not readonly:
         clean_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c or "").strip()]
         if has_verify_cmd or clean_cmds:
             gw_lines.append("验证策略：宿主机将在本轮结束后零额度自动运行 verify_cmds，请勿自行运行测试或语法检查，改完直接汇报。")
         else:
-            gw_lines.append("验证策略：宿主机未配置 verify_cmds，改完后请优先使用 run_checks（勿调 run_command）运行定向语法检查与相关单测自闭环后再汇报。")
+            gw_lines.append("验证策略：未配置 verify_cmds。按需做定向验证，可见时优先使用 run_checks，也可用获准的 run_command。说明未验证项。")
     return "\n".join(gw_lines) + "\n\n"
 
 

@@ -110,15 +110,20 @@ def get_hidden_legacy_tools(
     Keeps call_tool backward-compatible and automatically restores legacy tools if
     builtin_project_inspect is disabled or unavailable.
     """
+    from .effective_policy import effective_scout_modes
+
+    hidden = set()
+    if available_tool_names is None or "project_scout" in available_tool_names:
+        ready, read, audit = effective_scout_modes(directory or state_dir())
+        if not ready or read == audit == "off":
+            hidden.add("project_scout")
     if os.environ.get("GEMINI_BRIDGE_EXPOSE_LEGACY_READ_TOOLS", "").strip().lower() in ("1", "true", "yes"):
-        return set()
-    if available_tool_names is not None:
-        if "project_inspect" not in available_tool_names:
-            return set()
-        return set(LEGACY_READ_TOOLS_SUPERSEDED_BY_INSPECT)
-    if "builtin_project_inspect" in get_disabled_builtin_plugins(directory):
-        return set()
-    return set(LEGACY_READ_TOOLS_SUPERSEDED_BY_INSPECT)
+        return hidden
+    inspect_active = ("project_inspect" in available_tool_names if available_tool_names is not None
+                      else "builtin_project_inspect" not in get_disabled_builtin_plugins(directory))
+    if inspect_active:
+        hidden.update(LEGACY_READ_TOOLS_SUPERSEDED_BY_INSPECT)
+    return hidden
 
 
 def get_builtin_plugin_settings(directory: Path, *, include_catalog: bool = False) -> dict[str, Any]:

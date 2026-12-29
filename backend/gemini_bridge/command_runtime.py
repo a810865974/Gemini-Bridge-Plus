@@ -650,10 +650,9 @@ def register_commands(ctx):
 
     _shell_suffix, _ = _windows_shell_hint()
     _run_cmd_desc = (
-        "Run an owner-approved local shell command in a local project directory (tests/build scripts; requires local approval). "
-        "The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. "
-        "Supply background=true for a local dev server. Set compact=true to distill verbose test/build logs. "
-        "If it outlives the foreground wait, use command_status or stop_command with job_id."
+        "在本地项目目录以当前系统账户运行通用 Shell 命令或长进程。独立验证用 run_checks，注册任务用 run_task。"
+        "文件和 Git 操作用专用工具。后台服务设 background=true，精简日志用 compact=true。"
+        "前台等待超时后凭 job_id 调用 command_status 或 stop_command。"
         + _shell_suffix
     )
 
@@ -664,7 +663,7 @@ def register_commands(ctx):
     async def run_command(command: Annotated[str, Field(min_length=1, max_length=4000)],
                           cwd: str = ".",
                           timeout_seconds: Annotated[float, Field(
-                              gt=0, le=1800, description="Foreground wait in seconds. For long tests, request up to 1800 (30 minutes)."
+                              gt=0, le=1800, description="前台等待秒数。"
                           )] = 60,
                           background: bool = False, compact: bool = False,
                           stdin: Annotated[str | None, Field(
@@ -673,7 +672,6 @@ def register_commands(ctx):
                           )] = None,
                           project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory."""
         overwrite_target = _detect_source_overwrite_command(command, stdin)
         if overwrite_target:
             raise ValueError(
@@ -704,7 +702,7 @@ def register_commands(ctx):
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict:
-        """Run 1–6 verification/test commands concurrently in a local project directory and return a compact pass/fail summary."""
+        """并发运行相互独立的验证命令，汇总各项成败。注册任务用 run_task，通用 Shell 或长进程用 run_command。"""
         clean_cmds = [str(c or "").strip() for c in commands if str(c or "").strip()]
         if not clean_cmds:
             raise ValueError("Provide at least one non-empty command.")
@@ -759,7 +757,7 @@ def register_commands(ctx):
         compact: bool = False,
         wait_seconds: Annotated[float, Field(ge=0, le=STATUS_WAIT_MAX)] = 0,
     ) -> CommandResult:
-        """Read incremental stdout/stderr since the last read, status and exit code of your command. Pass wait_seconds (up to 35s) to long-poll until completion or timeout."""
+        """查询命令状态、退出码和上次读取后的增量 stdout/stderr。wait_seconds 可等待完成或超时。"""
         cid, _, _ = ctx.current_call()
         job = jobs.lookup(job_id, cid)
         if wait_seconds > 0 and not job.done.is_set():

@@ -162,7 +162,7 @@
   font-weight: 700;
   line-height: 11px;
   text-align: center;
-  box-shadow: 0 0 0 1.5px var(--surface, #fff);
+  box-shadow: 0 0 0 1.5px var(--card-bg);
   pointer-events: none;
 }
 

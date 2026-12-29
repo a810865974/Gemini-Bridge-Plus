@@ -218,6 +218,7 @@ def _hud_state_version(
 
     file_sigs = [
         ("chat_revision", _hud_read(get_chat_revision, directory) or 0),
+        ("live_files_rev", _hud_read(live_file_index.files_rev) or 0),
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),

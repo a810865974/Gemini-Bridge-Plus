@@ -337,8 +337,9 @@ class TestP1PromptHygieneFollowupHint(unittest.TestCase):
             project_name="demo",
         )
         self.assertIn("工具快路径", t1)
-        self.assertIn("禁止先调 file_access_scope", t1)
-        self.assertIn("同一轮并行调用", t1)
+        self.assertNotIn("禁止先调 file_access_scope", t1)
+        self.assertNotIn("同一轮并行调用", t1)
+        self.assertIn("按工具可见性与实际需要", t1)
         self.assertIn(
             'project_inspect(project="demo", read_items=['
             '{"path":"a.py","start_line":10,"max_lines":36},'

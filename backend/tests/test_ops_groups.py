@@ -219,6 +219,70 @@ class OpsGroupsPerfTests(unittest.TestCase):
         })
         self.assertEqual(rel_only, ["a.py", "src/a.py", "README.md", "docs/README.md"])
 
+    def test_running_delegate_skips_unfinalized_checkpoint_and_tracks_live_files(self):
+        pre_files = [{"path": f"E:\\repo\\src\\f{i}.py"} for i in range(29)]
+        g_start = {
+            "isActive": True,
+            "checkpoints": [
+                {"id": "cp_del", "action": "agy_delegate", "finalized": False, "files": pre_files},
+                {"id": "cp_host", "action": "apply_patch", "finalized": True, "files": [{"path": "E:\\repo\\src\\host.py"}]},
+            ],
+            "steps": [{
+                "action": "agent_delegate",
+                "running": True,
+                "jobStatus": "running",
+                "checkpointId": "cp_del",
+                "liveChangedFiles": [],
+            }],
+        }
+        self.assertEqual(ops_groups._collect_group_files(g_start), ["E:\\repo\\src\\host.py"])
+
+        g_start["steps"][0]["liveChangedFiles"] = [
+            {"path": "src/f0.py", "state": "editing"},
+            {"path": "src/f1.py", "state": "edited"},
+            {"path": "src/host.py", "state": "edited"},
+        ]
+        self.assertEqual(
+            ops_groups._collect_group_files(g_start),
+            ["E:\\repo\\src\\host.py", "src/f0.py", "src/f1.py"],
+        )
+
+        # Once finished, finalized pruned checkpoint + changedFiles take over cleanly
+        g_done = {
+            "isActive": False,
+            "checkpoints": [
+                {"id": "cp_del", "action": "agy_delegate", "finalized": True, "files": [{"path": "E:\\repo\\src\\f0.py"}]},
+            ],
+            "steps": [{
+                "action": "agent_delegate",
+                "running": False,
+                "jobStatus": "completed",
+                "checkpointId": "cp_del",
+                "changedFiles": ["src/f0.py", "src/f1.py"],
+                "liveChangedFiles": [{"path": "src/reverted.py", "state": "edited"}],
+            }],
+        }
+        self.assertEqual(ops_groups._collect_group_files(g_done), ["E:\\repo\\src\\f0.py", "src/f1.py"])
+
+    def test_completed_async_poll_resolves_prior_running_history_outcome(self):
+        group = {
+            "isActive": True,
+            "steps": [
+                {"action": "project_scout", "status": "running", "running": False},
+                {"action": "project_scout", "status": "succeeded", "running": False},
+            ],
+        }
+        ops_groups._resolve_card_error_state(group)
+        self.assertEqual([s["outcome"] for s in group["steps"]], ["ok", "ok"])
+
+        # Inactive card also clears stale historical non-engine running status
+        stale = {
+            "isActive": False,
+            "steps": [{"action": "project_scout", "status": "running", "running": False}],
+        }
+        ops_groups._resolve_card_error_state(stale)
+        self.assertEqual(stale["steps"][0]["outcome"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

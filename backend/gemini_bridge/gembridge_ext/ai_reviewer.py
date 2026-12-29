@@ -8,7 +8,7 @@ never allowing an LLM to downgrade a critical local-rule block.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from ..settings import read_json, state_dir, write_json
+from . import ai_model_profiles as profiles
 
 CONFIG_FILENAME = "ai_review.json"
 VALID_PROVIDERS = {"openai", "gemini", "ollama"}
@@ -241,13 +242,7 @@ def _invalidate_review_config_cache(directory: Path) -> None:
 
 def _load_review_config_uncached(directory: Path, raw_override: Any = None) -> dict[str, Any]:
     raw = read_json(directory / CONFIG_FILENAME, {}) if raw_override is None else raw_override
-    raw_d = raw if isinstance(raw, dict) else {}
-    cfg = _sanitize_config(raw_d)
-    for key in ("configVersion", "verifiedFingerprint", "verifiedAt", "verifiedLatencyMs"):
-        val, default = raw_d.get(key), DEFAULT_CONFIG[key]
-        cfg[key] = val if type(val) is type(default) else default
-    cfg["configVersion"], cfg["verifiedLatencyMs"] = max(1, cfg["configVersion"]), max(0, cfg["verifiedLatencyMs"])
-    return cfg
+    return profiles.normalize_config(raw)
 
 
 def load_review_config(directory: Path) -> dict[str, Any]:
@@ -264,7 +259,7 @@ def load_review_config(directory: Path) -> dict[str, Any]:
             sig, sig_ok = None, False
         cached = _REVIEW_CFG_CACHE.get(key) if sig_ok else None
         if cached is not None and cached[0] == sig:
-            return dict(cached[1])
+            return deepcopy(cached[1])
         try:
             raw: Any = {} if (sig is None and sig_ok) else json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -272,17 +267,11 @@ def load_review_config(directory: Path) -> dict[str, Any]:
         cfg = _load_review_config_uncached(directory, raw)
         if sig_ok and parse_ok:
             _REVIEW_CFG_CACHE[key] = (sig, cfg)
-        return dict(cfg)
+        return deepcopy(cfg)
 
 
 def _merge_config(existing: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    updated = {**existing, **_sanitize_config(payload, existing=existing)}
-    if compute_config_fingerprint(updated) != compute_config_fingerprint(existing):
-        updated.update(
-            configVersion=existing["configVersion"] + 1,
-            verifiedFingerprint="", verifiedAt="", verifiedLatencyMs=0,
-        )
-    return updated
+    return profiles.merge_config(existing, payload)
 
 
 def save_review_config(directory: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -358,6 +347,7 @@ def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
         "verifiedReason": verified_reason,
         "verifiedLatencyMs": cfg.get("verifiedLatencyMs", 0),
         "configVersion": cfg.get("configVersion", 1),
+        **profiles.get_public_profiles_fields(cfg),
     }
 
 
@@ -630,7 +620,7 @@ def _is_connection_reply(raw: str) -> bool:
 
 def test_review_connection(directory: Path, override: dict[str, Any] | None = None) -> dict[str, Any]:
     existing = load_review_config(directory)
-    patch = override if isinstance(override, dict) else {}
+    patch = profiles.connection_patch(existing, override)
     cfg = _merge_config(existing, patch)
     fingerprint = compute_config_fingerprint(cfg)
     ready, message = is_config_ready(cfg)
@@ -665,16 +655,11 @@ def test_review_connection(directory: Path, override: dict[str, Any] | None = No
             if updated["timeoutSeconds"] != current["timeoutSeconds"]:
                 updated["configVersion"] = current["configVersion"] + 1
             current = updated
-            current.update(
-                verifiedFingerprint=fingerprint,
-                verifiedAt=datetime.now(timezone.utc).isoformat(),
-                verifiedLatencyMs=ms,
-            )
+            profiles.set_verification(current, fingerprint, ms)
             write_json(directory / CONFIG_FILENAME, current)
             _invalidate_review_config_cache(directory)
             message = f"Connected ({ms} ms · {cfg['model']})"
-        elif current["verifiedFingerprint"] and compute_config_fingerprint(current) == fingerprint:
-            current["verifiedFingerprint"] = ""
+        elif profiles.clear_failed_verification(current, cfg["activeProfileId"], fingerprint):
             write_json(directory / CONFIG_FILENAME, current)
             _invalidate_review_config_cache(directory)
 

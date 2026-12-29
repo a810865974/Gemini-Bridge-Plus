@@ -267,6 +267,8 @@ def _op_hud_handoff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=10, project=resolved_proj_id or None)
     seen_files: list[str] = []
     for cp in cps:
+        if str(cp.get("action") or "").endswith("_delegate") and cp.get("finalized") is False:
+            continue
         for f in (cp.get("files") or []):
             fp = str(f.get("path") or "").strip()
             if fp and fp not in seen_files:
@@ -329,7 +331,13 @@ def _op_review_config_save(request: dict[str, Any], directory: Path) -> dict[str
 
 def _op_review_config_test(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     cfg = request.get("config") if isinstance(request.get("config"), dict) else None
-    return test_review_connection(directory, override=cfg)
+    return test_review_connection(directory, override=cfg if cfg is not None else request)
+
+
+def _op_review_models_list(request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    from .ai_model_profiles import fetch_provider_models
+    cfg = request.get("config", request.get("override"))
+    return fetch_provider_models(directory, override=cfg if isinstance(cfg, dict) else request)
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +674,7 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "review.config.get": _op_review_config_get,
     "review.config.save": _op_review_config_save,
     "review.config.test": _op_review_config_test,
+    "review.models.list": _op_review_models_list,
     # Tasks & Timeline
     "tasks.get": _op_tasks_get,
     "tasks.clear": _op_tasks_clear,

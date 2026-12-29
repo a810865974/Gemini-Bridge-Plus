@@ -9,11 +9,27 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from ..effective_policy import EffectivePolicy, effective_scout_modes, resolve_effective_policy
+
 REVIEW_CHECKLIST_ITEMS = "死代码、重复逻辑/调用、不合理限制、多余过程/过度实现"
-HOST_SELF_AUDIT_HINT = (
-    f"[自审] 交稿前确认自检全绿并逐文件通读所有改动diff与新建文件源码（禁跳大文件）：调用链上下游、高频短路、{REVIEW_CHECKLIST_ITEMS}；"
-    '跨3+文件或改公共契约时，可用 project_scout 并发扫未改邻近文件的同款重复/死代码/漏改调用方（存疑项补 mode="verify" 反证）'
-)
+HOST_SELF_AUDIT_HINT = "[自审] 交稿前确认自检全绿，逐文件通读全部 diff 与新建源码，核对调用链上下游、高频短路、死代码、重复逻辑/调用、不合理限制及过度实现。"
+SCOUT_READ_HINTS = {
+    "smart": "[SCOUT] 定点查证用 project_inspect；摸清范围、排查遗漏、追查未知根因或多方向调查，先派 project_scout 并发探查，再按需用 project_inspect 核实细节。定点查证一轮未清，转派 project_scout。",
+    "all": "[SCOUT] 跨模块、改公共契约、凭现象排障或规划前，必先派 project_scout 并发摸清相关实现、复用点与全仓消费方，免重复查记忆；仅明确局部单点小修免用。",
+    "off": "",
+}
+_SCOUT_AUDIT_SPLIT_RULE = "多目标按改动符号或模块拆成 questions 并发查，每条聚焦一项并附相关旧行为摘要，禁单题包揽全仓排查。"
+SCOUT_AUDIT_HINTS = {
+    "smart": (
+        "[侦察复核] 本轮改动≥3个源码文件，或涉及导出符号、签名、公共字段、配置键、CSS、i18n，或新增关键异常/降级分支，"
+        f"须派 project_scout 核查全仓断链、旧行为残留（含 tests/mock/patch）及新增分支漏测。{_SCOUT_AUDIT_SPLIT_RULE}未证实的关键外部假设逐条 verify。"
+    ),
+    "all": (
+        "[侦察复核] 所有逻辑改动必派 project_scout 核查全仓断链、旧行为残留（含 tests/mock/patch）及新增分支漏测，仅查适用项。"
+        f"{_SCOUT_AUDIT_SPLIT_RULE}未证实的关键假设逐条 verify。"
+    ),
+    "off": "",
+}
 EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (
     "[REMINDER] 识别到任务(含宿主只读/方案确认)文末必附引用块，仅纯聊天问答省略（每项一行，6全角空格分隔，无·/冒号/理由/额度）："
@@ -22,7 +38,7 @@ TURN_DISPATCH_REMINDER = (
 
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, Any] = OrderedDict()
-_SEEN_SELF_AUDIT_KEYS: OrderedDict[str, bool] = OrderedDict()
+_SEEN_SELF_AUDIT_KEYS: OrderedDict[str, tuple[bool, str]] = OrderedDict()
 _SEEN_PILOT_GUARD_VALUES: OrderedDict[str, str] = OrderedDict()
 _SEEN_REMINDER_MAX = 256
 _HOST_QUOTA_REFRESH_LOCK = threading.Lock()
@@ -86,9 +102,8 @@ def trigger_host_quota_refresh_async(state_dir: Path | None) -> bool:
 
 
 def _resolve_turn_reminder_key(session: Any = None, turn_key: str | None = None) -> str:
-    explicit = str(turn_key or "").strip()
-    if explicit:
-        return explicit
+    if turn_key is not None:
+        return str(turn_key).strip()
     tok = str(session.get("token") or "").strip() if isinstance(session, dict) else ""
     sess_path = str(session.get("path") or "").strip() if isinstance(session, dict) else ""
     try:
@@ -98,13 +113,17 @@ def _resolve_turn_reminder_key(session: Any = None, turn_key: str | None = None)
         if isinstance(cached, dict):
             tid = str(cached.get("turnId") or "").strip()
             cid = str(cached.get("chatId") or "").strip()
-            if tid and (not sess_cid or not cid or cid == sess_cid):
+            confirmed = str(cached.get("identityStatus") or "").strip().lower() == "confirmed"
+            if tid and confirmed and (not sess_cid or not cid or cid == sess_cid):
                 return f"turn:{tok}:{cid}:{tid}" if tok else f"turn:{cid}:{tid}"
     except Exception:
         pass
-    if tok:
-        return f"sess:{tok}"
     return ""
+
+
+def resolve_turn_reminder_key(session: Any = None) -> str:
+    """Capture the turn before tool execution, including an unconfirmed empty key."""
+    return _resolve_turn_reminder_key(session=session)
 
 
 def _claim_turn_slot(
@@ -137,40 +156,34 @@ def reset_turn_reminder_cache() -> None:
         _SEEN_PILOT_GUARD_VALUES.clear()
 
 
-def _effective_review_mode(enabled: bool, raw_mode: Any) -> str:
-    if not enabled:
-        return "off"
-    if isinstance(raw_mode, bool):
-        return "smart" if raw_mode else "off"
-    mode = str(raw_mode if raw_mode is not None else "off").strip().lower()
-    return mode if mode in ("off", "smart", "all") else "off"
+def build_host_self_audit_hint(state_dir: Path | None, *, modes=None) -> str:
+    try:
+        _, _, audit = modes or effective_scout_modes(state_dir)
+        audit_hint = SCOUT_AUDIT_HINTS[audit]
+        return f"{HOST_SELF_AUDIT_HINT}\n{audit_hint}" if audit_hint else HOST_SELF_AUDIT_HINT
+    except Exception:
+        return HOST_SELF_AUDIT_HINT
 
 
-def policy_fingerprint(cfg: dict[str, Any]) -> tuple[Any, ...]:
-    """Stable fingerprint of behavioral policy switches (excludes volatile quotas)."""
-    web_on = bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False))
-    cw_on = bool(cfg.get("copilotWebEnabled", True))
+def policy_fingerprint(cfg: dict[str, Any] | EffectivePolicy, state_dir: Path | None = None) -> tuple[Any, ...]:
+    """Write-side Scout audit changes have their own deduplication slot."""
+    policy = cfg if isinstance(cfg, EffectivePolicy) else resolve_effective_policy(state_dir, cfg=cfg)
     return (
-        bool(cfg.get("codexEnabled", True)),
-        bool(cfg.get("codexAutoCall", True)),
-        bool(cfg.get("agyEnabled", True)),
-        bool(cfg.get("agyAutoCall", True)),
-        web_on,
-        cw_on,
-        _effective_review_mode(web_on, cfg.get("geminiWebClosedLoopReview", "smart")),
-        _effective_review_mode(cw_on, cfg.get("copilotWebClosedLoopReview", "smart")),
-        bool(cfg.get("gitAutoCommit", False)),
+        policy.collab_mode, policy.collab_plugin_enabled,
+        policy.codex_enabled, policy.codex_auto_call, policy.agy_enabled, policy.agy_auto_call,
+        policy.gemini_web_enabled, policy.copilot_web_enabled,
+        policy.review_mode, policy.cw_review_mode, policy.git_auto_commit,
+        policy.scout_plugin_enabled, policy.scout_read_mode,
     )
 
 
-def build_policy_constraint_line(cfg: dict[str, Any]) -> str:
-    """Build concise, formal policy constraints derived from live multi-engine config."""
-    web_on = bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False))
-    cw_on = bool(cfg.get("copilotWebEnabled", True))
-    gw_rev = _effective_review_mode(web_on, cfg.get("geminiWebClosedLoopReview", "smart"))
-    cw_rev = _effective_review_mode(cw_on, cfg.get("copilotWebClosedLoopReview", "smart"))
-
+def build_policy_constraint_line(cfg: dict[str, Any] | EffectivePolicy) -> str:
+    policy = cfg if isinstance(cfg, EffectivePolicy) else resolve_effective_policy(None, cfg=cfg)
+    gw_rev = policy.review_mode if policy.gemini_web_enabled else "off"
+    cw_rev = policy.cw_review_mode if policy.copilot_web_enabled else "off"
     parts: list[str] = []
+    if not policy.collab_enabled:
+        parts.append("多模型协作=关（主控自行处理，显式指定除外）")
     if gw_rev == "off" and cw_rev == "off":
         parts.append("外审=关（规划/分工块禁主动列外审，核验仅写无审核/自核，显式要求除外）")
     elif gw_rev == "off":
@@ -179,14 +192,14 @@ def build_policy_constraint_line(cfg: dict[str, Any]) -> str:
         parts.append("外审=单路（仅启用Gemini，已关闭路径禁主动列审）")
 
     manual_engines: list[str] = []
-    if bool(cfg.get("codexEnabled", True)) and not bool(cfg.get("codexAutoCall", True)):
+    if policy.codex_enabled and not policy.codex_auto_call:
         manual_engines.append("codex")
-    if bool(cfg.get("agyEnabled", True)) and not bool(cfg.get("agyAutoCall", True)):
+    if policy.agy_enabled and not policy.agy_auto_call:
         manual_engines.append("agy")
     if manual_engines:
         parts.append(f"手动引擎={'/'.join(manual_engines)}（仅显式指定时调用）")
 
-    if bool(cfg.get("gitAutoCommit", False)):
+    if policy.git_auto_commit:
         parts.append("自动提交=开（仅限本轮验证通过的本地改动，不含 push/amend/reset）")
     else:
         parts.append("自动提交=关（仅显式指令时提交）")
@@ -194,16 +207,16 @@ def build_policy_constraint_line(cfg: dict[str, Any]) -> str:
     return "[POLICY] " + "｜".join(parts)
 
 
-def build_turn_dispatch_reminder(state_dir: Path | None) -> tuple[str, tuple[Any, ...] | None]:
+def build_turn_dispatch_reminder(
+    state_dir: Path | None, *, policy: EffectivePolicy | None = None,
+) -> tuple[str, tuple[Any, ...] | None]:
     """Return dynamic dispatchReminder text and behavioral policy fingerprint."""
     if state_dir is None:
         return TURN_DISPATCH_REMINDER, None
-    try:
-        from .config import get_multi_engine_config
-        cfg = get_multi_engine_config(state_dir, include_env=False)
-    except Exception:
-        return TURN_DISPATCH_REMINDER, None
-    return f"{TURN_DISPATCH_REMINDER}\n{build_policy_constraint_line(cfg)}", policy_fingerprint(cfg)
+    policy = policy or resolve_effective_policy(state_dir)
+    scout = SCOUT_READ_HINTS[policy.scout_read_mode]
+    lines = (TURN_DISPATCH_REMINDER, scout, build_policy_constraint_line(policy))
+    return "\n".join(filter(None, lines)), policy_fingerprint(policy)
 
 
 def format_pilot_guard_watermark(
@@ -273,38 +286,38 @@ def format_pilot_guard_watermark(
 def build_write_tool_pilot_guard(
     state_dir: Path,
     *,
+    policy: EffectivePolicy | None = None,
     changed_files: list[str] | tuple[str, ...] = (),
     diff_lines: int | None = None,
 ) -> str:
     """Lightweight real-time PILOT_GUARD watermark for direct file-edit tools."""
-    from .config import get_multi_engine_config
     from .delegate_guard import classify_closed_loop_review
 
-    cfg = get_multi_engine_config(state_dir, include_env=False)
-    web_on = bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False))
-    cw_on = bool(cfg.get("copilotWebEnabled", True))
+    policy = policy or resolve_effective_policy(state_dir)
+    web_on = policy.gemini_web_enabled
+    cw_on = policy.copilot_web_enabled
     review_tag, _ = classify_closed_loop_review(
-        cfg.get("geminiWebClosedLoopReview", "smart"),
+        policy.review_mode,
         gemini_web_enabled=web_on,
         changed_files=changed_files,
         diff_lines=diff_lines,
     )
     cw_review_tag, _ = classify_closed_loop_review(
-        cfg.get("copilotWebClosedLoopReview", "smart"),
+        policy.cw_review_mode,
         gemini_web_enabled=cw_on,
         changed_files=changed_files,
         diff_lines=diff_lines,
     )
     return format_pilot_guard_watermark(
-        codex_enabled=bool(cfg.get("codexEnabled", True)),
-        agy_enabled=bool(cfg.get("agyEnabled", True)),
+        codex_enabled=policy.codex_enabled,
+        agy_enabled=policy.agy_enabled,
         gemini_web_enabled=web_on,
         copilot_web_enabled=cw_on,
         closed_loop_review=review_tag,
         copilot_closed_loop_review=cw_review_tag,
-        codex_auto_call=bool(cfg.get("codexAutoCall", True)),
-        agy_auto_call=bool(cfg.get("agyAutoCall", True)),
-        git_auto_commit=bool(cfg.get("gitAutoCommit", False)),
+        codex_auto_call=policy.codex_auto_call,
+        agy_auto_call=policy.agy_auto_call,
+        git_auto_commit=policy.git_auto_commit,
     )
 
 
@@ -325,9 +338,8 @@ def attach_turn_first_call_reminder(
     if not isinstance(raw, (dict, str)) and not is_content_list:
         return raw
     key = _resolve_turn_reminder_key(session=session, turn_key=turn_key)
-    if not key:
-        return raw
-    reminder_text, fp = build_turn_dispatch_reminder(state_dir)
+    policy = resolve_effective_policy(state_dir) if state_dir is not None else None
+    reminder_text, fp = build_turn_dispatch_reminder(state_dir, policy=policy)
     if not _claim_turn_slot(_SEEN_REMINDER_KEYS, ("policy", fp), turn_key=key, max_entries=max_entries):
         return raw
     if state_dir is not None:
@@ -337,7 +349,7 @@ def attach_turn_first_call_reminder(
         if state_dir is None:
             return ""
         try:
-            wm = build_write_tool_pilot_guard(state_dir)
+            wm = build_write_tool_pilot_guard(state_dir, policy=policy)
             if _claim_turn_slot(_SEEN_PILOT_GUARD_VALUES, wm, turn_key=key, max_entries=max_entries):
                 return wm
         except Exception:

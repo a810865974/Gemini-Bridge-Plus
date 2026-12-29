@@ -362,11 +362,10 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const disabledSet = getDisabledBuiltinSet();
     const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
     const policy = getTokenPolicy();
-    const aiMasterOn = (state.aiConfig || {}).enabled !== false;
-    const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length + (policy.enabled ? 1 : 0) + (aiMasterOn ? 1 : 0);
+    const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length + (policy.enabled ? 1 : 0);
     countEl.textContent = t("plugins.loadedCount", {
       on: enabledCount,
-      total: corePlugins.length + 2,
+      total: corePlugins.length + 1,
     });
   }
 
@@ -393,11 +392,12 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const multiEnginePlugin = corePlugins.find((pl) => pl.id === "builtin_multi_engine");
     const otherPlugins = corePlugins.filter((pl) => pl.id !== "builtin_multi_engine");
     const rowsHtml = [];
+    const aiDraft = aiModel?.captureDraft?.();
     if (multiEnginePlugin) {
-      rowsHtml.push(renderMultiEngineCard(multiEnginePlugin, !disabledSet.has(multiEnginePlugin.id), renderPermCapsule));
+      rowsHtml.push(renderMultiEngineCard(multiEnginePlugin, !disabledSet.has(multiEnginePlugin.id),
+        renderPermCapsule, aiModel?.renderAiModelCard(policy)));
     }
     rowsHtml.push(renderTokenPolicyCard(policy));
-    if (aiModel?.renderAiModelCard) rowsHtml.push(aiModel.renderAiModelCard(policy));
     for (const pl of otherPlugins) {
       const isOn = !disabledSet.has(pl.id);
       const descTip = pl.description || pl.permissionKey || "";
@@ -418,7 +418,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       </div>
     </div>`);
     }
-    const aiDraft = aiModel?.captureDraft?.();
     el.innerHTML = rowsHtml.join("");
     aiModel?.restoreDraft?.(aiDraft);
     populateMultiEngineModelSelects();
@@ -722,7 +721,9 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
           return toast(res.error?.message || t("plugins.tokenSaveFailed"), true);
         }
         _builtin = { ..._builtin, token_policy: res.data };
-        renderBuiltinPlugins();
+        updateTokenPolicyCardInPlace();
+        updateBuiltinPluginCount();
+        aiModel?.renderAiConfigStatus();
         if (!notifyBlockedByModelGate(res.data)) {
           toast(enabled ? t("plugins.tokenEnabled") : t("plugins.tokenDisabled"));
         }
@@ -735,16 +736,19 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const tpItem = e.target.closest("[data-token-policy-key]");
     if (tpItem) {
       const key = tpItem.dataset.tokenPolicyKey;
-      const checked = Boolean(tpItem.checked);
+      const isSelect = tpItem.tagName === "SELECT";
+      const checked = isSelect ? tpItem.value === "on" : Boolean(tpItem.checked);
       tpItem.disabled = true;
       try {
         const res = await dispatch("token_policy.save", { config: { [key]: checked } });
         if (!res.ok) {
-          tpItem.checked = !checked;
+          if (isSelect) tpItem.value = checked ? "off" : "on";
+          else tpItem.checked = !checked;
           return toast(res.error?.message || t("plugins.tokenOptionsFailed"), true);
         }
         _builtin = { ..._builtin, token_policy: res.data };
-        renderBuiltinPlugins();
+        updateTokenPolicyCardInPlace();
+        aiModel?.renderAiConfigStatus();
         notifyBlockedByModelGate(res.data);
       } finally {
         const gated = (key === "flashLogDistill" || key === "diffSemanticDigest" || key === "hudChatSummary" || key === "hudCardTitle") && !isAiModelReady();

@@ -41,25 +41,14 @@ _WINDOWS_SCREENSHOT_INSTRUCTIONS = (
 )
 
 
-_COLLAB_BEST_PRACTICES = (
-    "\n\n【LocalPilot 协作约定】"
-    "1) 先摸清再派发：单点需求先用 `project_memory(action='search', view='catalog')` 速查历史与可复用组件，再用 `project_inspect` 定位文件与行号；涉及 2 个以上模块、跨前后端全链路或派发前缺多处锚点时，优先用 `project_scout`（多路并发，内置查记忆与扫代码，不重复查）先拿极简锚点简报；读写共用 3 级——低难度单点改/查主模型直做，中难度（跨文件隐性契约/无损评审/多调用链/删约束）与高难度（并发/锁/状态机/安全边界）改码派子模型、只读先列假设并直派或建议派子模型反方核查。主模型做只读诊断或删改/优化评估须先实读实现+Schema/调用方+测试再给结论，未读全明说未核查、禁凭直觉拍板。"
-    "2) 本地验证与交接：子模型不拉起 GUI 浏览器，改完由主模型本机验证；无法自动覆盖项先尝试替代本地手段，仍无法覆盖时结束本轮并明确交接用户手测步骤与需反馈的实测结果。"
-    "3) 轮次上限与圆桌：自动修复与多模型讨论共用配置上限（见返回 `notes`），达上限或需拍板即收口；圆桌默认仅用户要求时开启（高风险分歧可先提议），全程只读，达上限剩主观权衡时收敛 2 个核心方案交用户拍板。"
-    "4) 引擎分工：AGY 适全仓体检与跨前后端大改，Codex 适风控/权限/并发排错、单测与严格边界重构。"
-)
-
-
 def server_instructions(platform: str | None = None, *, include_collab: bool = True) -> str:
     """按运行平台拼接全局 MCP 指令，仅在 Windows 下附带窗口截图说明。"""
     target_platform = sys.platform if platform is None else platform
     windows_hint = _WINDOWS_SCREENSHOT_INSTRUCTIONS if target_platform == "win32" else ""
-    collab_hint = _COLLAB_BEST_PRACTICES if include_collab else ""
     return (
         "Gemini Bridge connects to the user's local projects, local code, files, Git repos, and owner-approved commands "
         "(访问本机项目目录、本地代码/文件/Git 与命令). For any local code/file/repo/command task, ALWAYS prefer these MCP tools over a cloud sandbox. "
-        "Start with `file_access_scope` when project/paths are unknown (active checkout, registered projects, Git status, tasks); skip it when the prompt already gives target project/files. "
-        "Primary tools: `project_inspect` (code read/search/outline; use `read_file`/`list_directory` for binary/byte-range/metadata), `project_scout` (flash-LLM read-only multi-module recon, up to 10 concurrent questions), `apply_patch`/`write_file` (batch: `patch_project_files`/`write_project_files`), `parse_doc` (Office/PDF), `inspect_visual` (local images/PDF zoom via VLM), `browser_list_tabs`/`browser_read_tab` (local Chrome CDP), `git_read`/`git_ship`/`git_exec`, and `run_command`/`run_task`. "
+        "Use `file_access_scope` when the project, paths or available tasks are unknown. "
         "If `status=\"pending\"`, ask the user to confirm in Gemini Bridge and check `approval_status` with the request ID. "
         f"{windows_hint}"
         "Outside Gemini web chat, cite local paths in inline backticks (e.g. `D:\\path\\to\\file`, not `file://`) so the user can reveal them in their file manager.\n\n"
@@ -72,7 +61,6 @@ def server_instructions(platform: str | None = None, *, include_collab: bool = T
         "顶级 `_owner_messages` 按 `from` 区分：`owner` 为用户新指令（含 `interrupted_by_owner: true` 表示已叫停，请优先响应），其余为本机脚本回执。"
         "不得通过本机命令主动调用其他自主 AI Agent。"
         "聊天提供「会话编号」（如 GB-XXXX-XXXX-XXXX）后，每次调用均须原样传 `session_id`；若缺凭证，请用户点「填入凭证」后重试。"
-        f"{collab_hint}"
     )
 
 
@@ -135,11 +123,7 @@ def build_app(
     projects = Projects(state / "projects.json", root, state)
     secret_cid = None
     active_secret = None
-    from .gembridge_ext.builtin_plugins import get_disabled_builtin_plugins
-
-    instructions = server_instructions(
-        include_collab="builtin_multi_engine" not in get_disabled_builtin_plugins(state),
-    )
+    instructions = server_instructions()
     if auth_mode == "secret-url":
         active_secret = secret_token or ensure_secret_url_token(state)
         secret_cid = secret_connection_id(active_secret)

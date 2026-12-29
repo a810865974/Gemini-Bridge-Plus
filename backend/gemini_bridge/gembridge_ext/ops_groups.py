@@ -452,6 +452,7 @@ def _is_soft_miss_step(st: dict[str, Any], act: str, eff: str) -> bool:
 
 def _resolve_card_error_state(group: dict[str, Any]) -> None:
     unresolved: list[dict[str, Any]] = []
+    pending_running: list[dict[str, Any]] = []
     had_error = False
     for st in group.get("steps") or []:
         if st.get("running"):
@@ -466,12 +467,33 @@ def _resolve_card_error_state(group: dict[str, Any]) -> None:
             st["outcome"] = "real_error"
             had_error = True
             unresolved.append(st)
+            if pending_running and act:
+                remaining_err: list[dict[str, Any]] = []
+                for prev in pending_running:
+                    if str(prev.get("action") or "") == act:
+                        prev["outcome"] = "real_error"
+                    else:
+                        remaining_err.append(prev)
+                pending_running = remaining_err
         elif eff and eff.lower() in {"running", "queued", "pending"}:
             st["outcome"] = "running"
+            if not _is_engine_root(st):
+                pending_running.append(st)
         else:
             st["outcome"] = "ok"
+            if pending_running and act:
+                remaining: list[dict[str, Any]] = []
+                for prev in pending_running:
+                    if str(prev.get("action") or "") == act:
+                        prev["outcome"] = "ok"
+                    else:
+                        remaining.append(prev)
+                pending_running = remaining
             if eff and unresolved:
                 unresolved = [f for f in unresolved if not _step_recovers_failure(f, st)]
+    if pending_running and not group.get("isActive") and not unresolved:
+        for prev in pending_running:
+            prev["outcome"] = "ok"
     group["hasError"] = bool(unresolved)
     if had_error and not unresolved:
         group["recoveredError"] = True
@@ -505,6 +527,8 @@ def _build_followup_job_ref(
         job_ref["changedFiles"] = list(rec["changedFiles"])
     if rec.get("liveChangedFiles"):
         job_ref["liveChangedFiles"] = list(rec["liveChangedFiles"])
+    if rec.get("checkpointId"):
+        job_ref["checkpointId"] = str(rec["checkpointId"])
     if include_heavy_previews:
         job_ref["promptPreview"] = rec.get("promptPreview") or ""
         job_ref["summaryPreview"] = rec.get("summaryPreview") or ""
@@ -554,6 +578,8 @@ def _attach_engine_usage(
                         st["changedFiles"] = list(rec["changedFiles"])
                     if rec.get("liveChangedFiles"):
                         st["liveChangedFiles"] = list(rec["liveChangedFiles"])
+                    if rec.get("checkpointId"):
+                        st["checkpointId"] = str(rec["checkpointId"])
                     turn_recs[str(rec["jobId"])] = rec
             elif _is_engine_followup(st):
                 rec = matches.get(id(st))
@@ -900,7 +926,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                         merged["pollSpanSec"] = int(round(last_ts - first_ts))
                     if prev_ref := prev.get("jobRef"):
                         job_ref = dict(merged.get("jobRef") or prev_ref)
-                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", "liveChangedFiles", "uiReview", *_UI_SUMMARY_FIELDS):
+                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", "liveChangedFiles", "checkpointId", "uiReview", *_UI_SUMMARY_FIELDS):
                             if not job_ref.get(key) and prev_ref.get(key):
                                 job_ref[key] = prev_ref[key]
                         merged["jobRef"] = job_ref
@@ -1311,6 +1337,15 @@ def _is_abs_file_key(k: str) -> bool:
     return k.startswith("/") or (len(k) >= 3 and k[0].isalpha() and k[1] == ":" and k[2] == "/")
 
 
+def _is_step_running(st: dict[str, Any]) -> bool:
+    job_ref = st.get("jobRef") if isinstance(st.get("jobRef"), dict) else None
+    return bool(
+        st.get("running")
+        or st.get("jobStatus") == "running"
+        or (job_ref is not None and job_ref.get("status") == "running")
+    )
+
+
 def _collect_group_files(g: dict[str, Any]) -> list[str]:
     seen_files: list[str] = []
     exact_set: set[str] = set()
@@ -1343,7 +1378,27 @@ def _collect_group_files(g: dict[str, Any]) -> list[str]:
             rel_set.add(k)
         seen_files.append(p)
 
+    running_cp_ids: set[str] = set()
+    has_running_delegate = False
+    for st in g.get("steps") or []:
+        if not isinstance(st, dict) or not _is_step_running(st):
+            continue
+        job_ref = st.get("jobRef") if isinstance(st.get("jobRef"), dict) else None
+        if st.get("action") == "agent_delegate":
+            has_running_delegate = True
+        for cp_id in (st.get("checkpointId"), job_ref.get("checkpointId") if job_ref else None):
+            clean_cp = str(cp_id or "").strip()
+            if clean_cp:
+                running_cp_ids.add(clean_cp)
+
     for cp in g.get("checkpoints") or []:
+        if not isinstance(cp, dict):
+            continue
+        cp_id = str(cp.get("id") or "").strip()
+        if cp_id and cp_id in running_cp_ids:
+            continue
+        if has_running_delegate and str(cp.get("action") or "").endswith("_delegate") and cp.get("finalized") is False:
+            continue
         for f in cp.get("files") or []:
             _add(f.get("path") if isinstance(f, dict) else f)
     for st in g.get("steps") or []:
@@ -1351,10 +1406,16 @@ def _collect_group_files(g: dict[str, Any]) -> list[str]:
             continue
         for item in st.get("changedFiles") or []:
             _add(item)
-        job_ref = st.get("jobRef")
-        if isinstance(job_ref, dict):
+        job_ref = st.get("jobRef") if isinstance(st.get("jobRef"), dict) else None
+        if job_ref is not None:
             for item in job_ref.get("changedFiles") or []:
                 _add(item)
+        if _is_step_running(st):
+            for item in st.get("liveChangedFiles") or []:
+                _add(item.get("path") if isinstance(item, dict) else item)
+            if job_ref is not None:
+                for item in job_ref.get("liveChangedFiles") or []:
+                    _add(item.get("path") if isinstance(item, dict) else item)
         for item in _extract_step_changed_files(st):
             _add(item)
     return seen_files

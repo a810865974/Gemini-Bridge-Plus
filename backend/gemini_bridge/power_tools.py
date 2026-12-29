@@ -163,14 +163,15 @@ def add_power_tools(mcp, queue=None, grant=lambda: (None, None), *, ctx=None):
     atexit.register(queue.close)
     power = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
-    @mcp.tool(annotations=power)
+    warning = (f"仅在用户明确要求时调用，操作会中断当前工作。倒计时 {getattr(queue, 'grace', GRACE)} 秒内可取消。"
+               "受当前权限和系统策略约束，待执行回执不代表已完成。")
+
+    @mcp.tool(annotations=power, description="关闭本机电源。" + warning)
     async def shutdown_pc(project: str | None = None) -> dict:
-        """Shut DOWN the connected owner's PC after a fixed 60-second cancellable countdown. Only for an explicit user request, subject to client approval and OS policy. Returns a pending receipt, not proof of shutdown."""
         return await asyncio.to_thread(queue.request, "shutdown", *grant())
 
-    @mcp.tool(annotations=power)
+    @mcp.tool(annotations=power, description="使本机进入睡眠（挂起到内存）。" + warning)
     async def suspend_pc(project: str | None = None) -> dict:
-        """Put the connected owner's PC into standby (suspend to RAM) after a fixed 60-second cancellable countdown. Only for an explicit user request, subject to client approval and OS policy. Not hibernation or shutdown."""
         return await asyncio.to_thread(queue.request, "suspend", *grant())
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

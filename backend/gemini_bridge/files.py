@@ -370,7 +370,7 @@ def _register_transfer_tools(
             paths: Annotated[list[str], Field(min_length=1, max_length=12)],
             ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
         ) -> dict:
-            """Get one-time HTTPS download links for 1–12 local files in one call. Results follow input order with a link or an error for each path."""
+            """批量生成本地文件的一次性 HTTPS 下载链接，按输入顺序逐项返回链接或错误。"""
             results = []
             for path in paths:
                 try:
@@ -395,7 +395,7 @@ def add_file_tools(
 
     @mcp.tool(annotations=read_only)
     def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
-        """Start here for local code / local project access (prefer over cloud workspace): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
+        """项目、路径或可用任务未知时调用，获取本地项目范围、Git 状态、项目指令与注册任务；目标已明确时可跳过。无参数时选择默认项目，worktree 为关联工作树绝对路径。"""
         default_path = projects.select()[2] if projects else (home if root is None or root == Path("/") else root)
         result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
                   "tools": "Files, project editing, registered tasks, and Git. Use read_image to view project images."}
@@ -426,7 +426,7 @@ def add_file_tools(
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=200)] = 100,
     ) -> dict:
-        """List files and folders in a local directory with exact byte sizes, symlinks, ignored dirs, and pagination (prefer project_inspect(list_dirs=...) for routine browsing). Use next_offset to page."""
+        """List local directory metadata including exact byte sizes, symlinks and ignored directories. Use next_offset for pagination."""
         folder = get_path(path)
         with pin_parents(folder, include_leaf=True), os.scandir(folder) as entries:
             page = sorted(entries, key=lambda entry: entry.name)[offset:offset + limit + 1]
@@ -447,7 +447,7 @@ def add_file_tools(
         max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES)] = READ_SIZE,
         encoding: Literal["utf8", "base64"] = "utf8",
     ) -> dict:
-        """Read a local file by byte range (non-UTF-8/binary/large chunks, default 64 KiB, max 1 MiB; prefer project_inspect for routine source code). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
+        """按字节范围读取单个本地文件，用 next_offset 续读。二进制或非 UTF-8 内容用 base64。"""
         p, expected_identity = _resolve_read_target(path, get_path, mcp)
         return _read_file_chunk(p, offset, max_bytes, encoding, expected_identity=expected_identity)
 
@@ -456,7 +456,7 @@ def add_file_tools(
         path: str,
         max_bytes: Annotated[int, Field(ge=1, le=MAX_IMAGE_BYTES)] = MAX_IMAGE_BYTES,
     ) -> list:
-        """View a local project image or a PNG returned by window_screenshot. Limits each call to 5 MiB."""
+        """查看本地项目图片或 window_screenshot 返回的截图。"""
         permissions = getattr(mcp, "permissions", None)
         target = Path(permissions.current_call()[1].targets[0]) if permissions else get_path(path)
         return await asyncio.to_thread(
@@ -471,7 +471,7 @@ def add_file_tools(
         encoding: Literal["utf8", "base64"] = "utf8",
         overwrite: bool = False,
     ) -> str:
-        """Create or replace a local file in the user's project directory (requires local approval; set overwrite=true to replace). Parents must exist."""
+        """新建或整文件替换单个本地文件。替换需 overwrite=true，父目录须已存在。"""
         p = get_path(path)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
         written = _write_file_checked(p, path, data, overwrite, projects)

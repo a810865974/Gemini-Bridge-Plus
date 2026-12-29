@@ -89,7 +89,7 @@ class GovernanceTests(unittest.TestCase):
             job = dict(jobId="j", badge="b", engine="codex", readonly=False, notes=[],
                        changedFiles=["a.py"], verifyExitCode=code)
             result = finalize_terminal_job(
-                Mock(), job, final_status="completed", final_digest="", assistant_text="",
+                Mock(state=self.root), job, final_status="completed", final_digest="", assistant_text="",
                 diff_info={}, verify_summary="", active_watchdog=None, engine_invoked=True,
                 save_session_fn=Mock(), now_iso_fn=lambda: "", format_efficiency_fn=Mock(),
                 get_config_fn=Mock(return_value={"geminiWebEnabled": False}),
@@ -110,7 +110,7 @@ class GovernanceTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 job = dict(jobId="j", badge="b", engine="codex", readonly=readonly, notes=[],
                            changedFiles=files, verifyExitCode=code, reviewPolicy={"decision": "needed"})
-                mgr = Mock()
+                mgr = Mock(state=self.root)
                 mgr._build_l0_digest.return_value = "ok"
                 result = finalize_terminal_job(
                     mgr, job, final_status=status, final_digest="ok", assistant_text="",

@@ -66,7 +66,8 @@ def _wait(job: dict, scout_id: str, seconds: int) -> dict:
                 elapsed_sec=round(time.monotonic() - job["start"], 3),
                 completed=sum(lane["status"] in ("completed", "failed") for lane in lanes),
                 total=len(lanes), lanes=lanes, dropped_questions=job["dropped_questions"],
-                hint=f'请调用 project_scout(scout_id="{scout_id}", wait_sec=40) 继续等待。')
+                **job.get("limits", {}),
+                hint=f'请调用 project_scout(scout_id="{scout_id}", wait_sec={DEFAULT_WAIT_SEC}) 继续等待。')
 
 
 def project_scout_impl(
@@ -93,10 +94,13 @@ def project_scout_impl(
     ready, cfg, reason = ai_reviewer.is_flash_model_ready(state_dir)
     if not ready:
         return dict(ok=False, error="flash_model_not_ready", reason=reason, hint="请先启用并验证小模型配置。")
+    if cfg and cfg.get("scoutReadMode") == cfg.get("scoutAuditMode") == "off":
+        return dict(ok=False, error="project_scout_disabled")
     limit = int(max_concurrency) if (max_concurrency and int(max_concurrency) > 0) else None
     all_tasks = [q.strip() for q in [question, *(questions or [])] if q and q.strip()]
     tasks = all_tasks[:limit] if limit is not None else all_tasks
     dropped = len(all_tasks) - len(tasks)
+    applied_limits = {"max_concurrency": limit} if dropped else {}
     if not tasks:
         return dict(ok=False, error="question_required", concurrency=0, results=[])
 
@@ -149,21 +153,22 @@ def project_scout_impl(
                 with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
                     results = list(pool.map(lambda i: scout(i, client), range(len(tasks))))
         return dict(ok=any(not r["error"] for r in results), status="completed", model=model, mode=mode_norm,
-                    dropped_questions=dropped,
+                    dropped_questions=dropped, **applied_limits,
                     elapsed_sec=round(time.monotonic() - start, 3), concurrency=len(tasks), results=results)
 
     if wait_sec is None:
         return run()
 
     scout_id = uuid.uuid4().hex
-    job = dict(project_id=project_id, start=start, done=threading.Event(), lanes=lanes, dropped_questions=dropped)
+    job = dict(project_id=project_id, start=start, done=threading.Event(), lanes=lanes,
+               dropped_questions=dropped, limits=applied_limits)
 
     def background() -> None:
         try:
             result = run()
         except Exception as exc:
             result = dict(ok=False, status="completed", error=type(exc).__name__, model=model, mode=mode_norm,
-                          dropped_questions=dropped,
+                          dropped_questions=dropped, **applied_limits,
                           elapsed_sec=round(time.monotonic() - start, 3), concurrency=len(tasks), results=[])
         with _SCOUT_LOCK:
             job.update(result=dict(result, scoutId=scout_id), finished=time.monotonic())

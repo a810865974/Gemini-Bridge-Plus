@@ -601,7 +601,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def checkpoints_restore(checkpoint_id: str, force: bool = False, project: str | None = None) -> dict[str, Any]:
-        """Atomically restore local files to a previously captured pre-mutation checkpoint (captures a pre-restore undo snapshot)."""
+        """恢复检查点并创建恢复前快照。默认拒绝与后续修改冲突的恢复，失败时尝试回滚并报告残留。"""
         meta = cp_store.get_checkpoint_meta(checkpoint_id)
         target_project = project
         if target_project is None and meta is not None:
@@ -613,7 +613,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def workspace_memory_read(project: str | None = None) -> dict[str, Any]:
-        """Read the per-workspace cross-session Markdown progress memory (stored outside the Git repository)."""
+        """读取工作区跨会话交接进度，存储在 Git 仓库外。"""
         _, _, root = ctx.projects.select(project, None)
         return mem_store.read(root)
 
@@ -624,7 +624,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         mode: str = "replace",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Update one section (目标/已定决策/已改文件/下一步/未决问题) of the per-workspace progress memory (rejects secrets)."""
+        """更新工作区跨会话交接进度中的指定章节（目标/已定决策/已改文件/下一步/未决问题），禁止写入密钥。"""
         _, _, root = ctx.projects.select(project, None)
         return mem_store.update(root, section, content, mode=mode)
 
@@ -673,7 +673,8 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Primary 1-step read-only project probe: list_dirs, search_query (filenames), grep_queries (<=6 concurrent; sparse hits auto-expand context unless grep_context=0), outline_files (symbols+ranges), read_symbols ([{path,symbol}], +sha256), read_items ([{path,start_line,max_lines}], +sha256), expand_hits ({limit:1..6,outline,symbols,fallback_lines:0..200,max_total_chars:1000..32000} auto-expands top hits). Ex: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
+        """定点只读查证。读取已知文件、符号、目录或精确检索目标；未知范围、遗漏排查和根因调查按当前侦察策略处理。
+        list_dirs, search_query (filenames), grep_queries (<=6 concurrent; sparse hits auto-expand context unless grep_context=0), outline_files (symbols+ranges), read_symbols ([{path,symbol}], +sha256), read_items ([{path,start_line,max_lines}], +sha256), expand_hits ({limit:1..6,outline,symbols,fallback_lines:0..200,max_total_chars:1000..32000} auto-expands top hits). Ex: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
         _, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_inspect_impl,
@@ -707,7 +708,7 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
         visual_pages: list[int] | None = None, question: str = "",
         project: str | None = None,
     ) -> list:
-        """Extract text, Markdown tables, and OCR from .pdf/.docx/.xlsx/.pptx. 1-based start_page/end_page (<=max_pages; scanned PDFs: 5-10 pages/call, resume via ocr_next_page if ocr_truncated). Optional `question` filters up to 120K chars via Flash LLM (skips auto visual pages unless visual_pages is set). Image/diagram/low-OCR PDF pages return inline JPEG + visual_pages_downloads URLs; set visual_pages=[] for text-only or visual_pages=[79,80] for specific pages."""
+        """提取 PDF 和 Office 文档的文本、表格与 OCR 内容。扫描件截断后从 ocr_next_page 续读。question 可筛选内容，visual_pages 指定 PDF 图页，传空列表仅取文本。"""
         _, _, root = ctx.projects.select(project, None)
         collected_images: list[dict[str, Any]] = []
         result = await asyncio.to_thread(
@@ -787,7 +788,7 @@ def _register_visual_and_browser_tools(ctx, state: Path, pdf_visual_dir: Path) -
         grid_overlay: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect a local image or PDF page via the configured VLM and return text directly (works even if client strips images). Supports normalized crop_box=[x0,y0,x1,y1] (300 DPI PDF re-render), 0..1 grid_overlay (two-stage zoom), and a 3-use preview download_url."""
+        """用视觉模型解读本地图片或 PDF 页面并返回文字。crop_box 使用归一化坐标 [x0,y0,x1,y1]，grid_overlay=true 叠加网格。预览链接使用次数以返回的 max_uses 为准。"""
         _, _, root = ctx.projects.select(project, None)
         auth = getattr(ctx, "auth", None)
         return await asyncio.to_thread(
@@ -814,7 +815,7 @@ def _register_visual_and_browser_tools(ctx, state: Path, pdf_visual_dir: Path) -
         port: int | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """List open local Chrome CDP tabs (default port 9222) with tab_id, title, URL, and readability status. Never steals focus or switches desktops."""
+        """通过 CDP 列出本机 Chrome 标签页的 tab_id、标题、网址和可读状态，不切换焦点。"""
         ctx.projects.select(project, None)
         return await list_browser_tabs_impl(port=port, state_dir=state)
 
@@ -828,7 +829,7 @@ def _register_visual_and_browser_tools(ctx, state: Path, pdf_visual_dir: Path) -
         port: int | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Read an open local Chrome CDP tab without stealing focus or switching desktops. mode='text' extracts visible text (Shadow DOM, skips passwords/sensitive hosts; optional `question` filters up to 120K chars via Flash LLM); mode='visual' takes a silent screenshot and queries the VLM with `question`."""
+        """通过 CDP 后台读取已打开的 Chrome 标签页。text 提取可见文本，可用 question 筛选；visual 静默截图并由视觉模型回答 question。"""
         ctx.projects.select(project, None)
         auth = getattr(ctx, "auth", None)
         return await read_browser_tab_impl(
@@ -863,12 +864,7 @@ def _register_scout_tools(ctx, state: Path) -> None:
         include_evidence: bool = False,
         scout_id: str = "", wait_sec: int = DEFAULT_WAIT_SEC,
     ) -> dict[str, Any]:
-        """用已验证的小模型只读侦察项目，向配置的网关发送脱敏片段，并发回答多个问题并引用证据（默认不限并发）。
-        mode="explore"（默认，广扫定位）或 "verify"（反证核验，假设主张可能是误报并查调用方/单测/边界，输出成立/推翻/部分成立）。
-        拆路与两段式策略：独立查点或二轮反证按 1 对 1 拆路；全仓找重复/同类隐患按横切主题拆路；强耦合上下游接缝用链式重叠（12/23）。
-        纯定位无需二轮；涉及改删代码、定性缺陷或边界红线时，广扫后对存疑/高价值结论按条并发调 mode="verify" 洗误报。
-        默认等待 40s，完成即直出。超时自动转后台并返回 scoutId，再传 scout_id 继续等待。
-        """
+        """并发只读侦察项目。explore 广扫定位，verify 核查具体主张。按独立方向拆分 questions，向配置网关发送脱敏片段。超时将 scoutId 传入 scout_id 续等。"""
         pid, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_scout_impl, root, state, pid, question=question, questions=questions,
@@ -892,11 +888,7 @@ def _register_project_memory(ctx, state: Path) -> None:
         summarized_only: bool = True, group_by_card: bool = True, view: str = "catalog",
         search_scope: str | None = None,
     ) -> dict[str, Any]:
-        """Read summarized cards by default (view="catalog") via overview, module (module_id),
-        day (YYYY-MM-DD, default today) or search. Use view="timeline" for detailed summaries
-        and action="detail" with digestCycleId or cycle_id as cycle_id for original sources.
-        Set summarized_only=False only to include unsummarized history. Use search_scope="all"
-        to match excerpts too, or "summary" for summaries only. Set sync to refresh facts first."""
+        """查询项目历史工作与模块摘要。action 支持 overview、module、day、search 和 detail。用 view="timeline" 查看详细摘要，detail 将 digestCycleId 或 cycle_id 传给 cycle_id 追溯原文。search_scope="all" 包含摘录，sync 可先刷新。"""
         pid, _, _ = ctx.projects.select(project, None)
         request = dict(moduleId=module_id, query=query, pathPrefix=path_prefix, exactPath=exact_path,
                        day=day, cycleId=cycle_id, starredOnly=starred_only, includeRemoved=include_removed,
@@ -914,7 +906,7 @@ def _register_chat_log_tools(ctx, state: Path) -> None:
         chat_id: str = "",
         limit: int = 8,
     ) -> dict[str, Any]:
-        """Search the active chat, or a specific chat when chat_id is supplied."""
+        """检索原始对话记录。默认查当前对话，可用 chat_id 指定其他对话。"""
         return search_chat_log(state, query, chat_id, limit)
 
 
@@ -1081,7 +1073,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         engines: list[str] | None = None,
         wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """Read-only consult/explore/brainstorm/review via enabled engines (Codex/AGY/Gemini Web/Copilot Web; no edits). Set review=True for code reviews (appends checklist on R1). Single engine="auto" (dynamic) or fan-out engines=["codex","agy",...] (<=6 explicit names, never "auto") with shared wait_sec/wait_mode ("all"|"any"). Pass precise anchors ([{"path":"a.py","lines":"10-45"}], auto-inlined); batch or split by coupling, and reuse conversation_id only on same-scope follow-ups (note external edits; keep same effort on AGY); start fresh on scope/file-set switch or after heavy turns (except closed-loop reviews governed by the review Skill). Roundtable: R1 moderator_take (UI-only, blind to peers); R2+ relay_context (peer-only, hidden from UI)."""
+        """只读咨询或审查，不修改文件。代码审查传 review=true；并发咨询用 engines 指定引擎列表（不含 auto），同范围追问可复用 conversation_id。"""
         if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
             project_id, _, root = ctx.projects.select(project, None)
             return await _start_agent_job(
@@ -1138,7 +1130,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate one workspace edit to Gemini Web/Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "gemini_web"/"codex"/"agy". When web is enabled with sufficient 5h headroom and the clone can handle the edit, prefer engine="gemini_web" (explicit_override=True) to conserve AGY/Codex weekly quota; use codex/agy when web is off/low or for heavy cross-perspective debugging. Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id only on same/overlapping-file follow-ups (note external edits; keep same effort on AGY); start fresh on new file sets or after heavy turns. Default to verify_cmds (zero-token host run, saving sub-engine tool calls & quota); omit verify_cmds only when iterative live self-testing is genuinely needed."""
+        """委派工作区编辑。默认 engine="auto" 遵循当前动态策略；仅用户明确指定引擎时传 explicit_override=true。用 target_files/anchors 限定范围，优先传 verify_cmds 由宿主验证。"""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -1178,7 +1170,7 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
         preview_version: str | None = None,
         preview_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Get status/L0 digest of job_id or job_ids (<=8 same-project, shared wait_sec<=40s, wait_mode="all"|"any"; prefer server-side wait over polling; include_log_tail=true for log tail; pass preview_version="" first, then reuse returned value to skip unchanged previews). Omit both to list recent jobs. Judge engine health from progress/lastEventAgeSec/liveText/browserState: if a running job looks stuck or abnormal, stop waiting and report to the user for inspection—never preemptively call agent_job_cancel or dispatch a duplicate job."""
+        """查询任务状态与摘要。单任务 job_id 用 preview_version，批量 job_ids 用 preview_versions（任务 ID 到版本的映射）。首次传空字符串请求预览，后续回传版本跳过未变化内容。可用 wait_sec 等待，省略任务 ID 列出近期任务。"""
         def _with_health_note(proj: dict[str, Any]) -> dict[str, Any]:
             if str(proj.get("status") or "").lower() == "running":
                 age = proj.get("lastEventAgeSec")

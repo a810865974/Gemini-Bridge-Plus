@@ -1413,7 +1413,7 @@ mark.diff-hl-add {
   margin-top: 8px;
   border-radius: 50%;
   overflow: hidden;
-  background: #ffffff;
+  background: var(--card-bg);
   border: 1px solid var(--card-border, var(--border));
   padding: 4px;
 }

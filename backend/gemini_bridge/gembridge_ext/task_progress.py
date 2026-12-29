@@ -354,6 +354,47 @@ def _attach_checkpoints_to_tasks(
     return unmatched
 
 
+def _finalize_timeline_card(card: dict[str, Any]) -> dict[str, Any]:
+    seen_files: list[str] = []
+    for cp in card["checkpoints"]:
+        if not card.get("chatId") and cp.get("chatId"):
+            card["chatId"] = str(cp["chatId"]).strip()
+        if not card.get("chatTitle") and cp.get("chatTitle"):
+            full_t = str(cp["chatTitle"]).strip()
+            card["chatTitleFull"] = full_t
+            card["chatTitle"] = clean_gemini_chat_title(full_t, max_len=16)
+        if not card.get("turnId") and cp.get("turnId"):
+            card["turnId"] = str(cp["turnId"]).strip()
+        if not card.get("turnPrompt") and cp.get("turnPrompt"):
+            card["turnPrompt"] = clean_turn_prompt(cp["turnPrompt"])
+        if str(cp.get("action") or "").endswith("_delegate") and cp.get("finalized") is False:
+            continue
+        for f in cp.get("files") or []:
+            p = str(f.get("path") if isinstance(f, dict) else f)
+            if p and p not in seen_files:
+                seen_files.append(p)
+    card.setdefault("chatId", "")
+    card.setdefault("chatTitle", "")
+    card.setdefault("chatTitleFull", card.get("chatTitle") or "")
+    card.setdefault("turnId", "")
+    card.setdefault("turnPrompt", "")
+    card["files"] = seen_files
+    card["fileCount"] = len(seen_files)
+    card["checkpointIds"] = [cp["id"] for cp in card["checkpoints"]]
+    card["canRollback"] = bool(card["checkpointIds"])
+    if not card["title"]:
+        first_action = card["checkpoints"][0].get("action", "edit") if card["checkpoints"] else "edit"
+        prompt_title = (
+            summarize_turn_prompt(card.get("turnPrompt") or "", max_len=80, max_width=80)
+            if first_action != "pre-restore" else ""
+        )
+        card["title"] = prompt_title or _format_synthetic_title(seen_files, str(first_action))
+    card["_sortTs"] = _parse_iso_ts(card.get("updatedAt") or card.get("createdAt"))
+    for k in ("_startTs", "_endTs", "_oldestTs", "_newestTs"):
+        card.pop(k, None)
+    return card
+
+
 def build_unified_timeline(
     directory: Path,
     cp_store: Any,
@@ -462,47 +503,7 @@ def build_unified_timeline(
             })
 
     # Finalize files, counts, and titles on all cards
-    all_cards: list[dict[str, Any]] = []
-    for card in [*task_cards, *synthetic_cards]:
-        seen_files: list[str] = []
-        for cp in card["checkpoints"]:
-            if not card.get("chatId") and cp.get("chatId"):
-                card["chatId"] = str(cp["chatId"]).strip()
-            if not card.get("chatTitle") and cp.get("chatTitle"):
-                full_t = str(cp["chatTitle"]).strip()
-                card["chatTitleFull"] = full_t
-                card["chatTitle"] = clean_gemini_chat_title(full_t, max_len=16)
-            if not card.get("turnId") and cp.get("turnId"):
-                card["turnId"] = str(cp["turnId"]).strip()
-            if not card.get("turnPrompt") and cp.get("turnPrompt"):
-                card["turnPrompt"] = clean_turn_prompt(cp["turnPrompt"])
-            for f in cp.get("files") or []:
-                p = str(f.get("path") if isinstance(f, dict) else f)
-                if p and p not in seen_files:
-                    seen_files.append(p)
-        card.setdefault("chatId", "")
-        card.setdefault("chatTitle", "")
-        card.setdefault("chatTitleFull", card.get("chatTitle") or "")
-        card.setdefault("turnId", "")
-        card.setdefault("turnPrompt", "")
-        card["files"] = seen_files
-        card["fileCount"] = len(seen_files)
-        card["checkpointIds"] = [cp["id"] for cp in card["checkpoints"]]
-        card["canRollback"] = bool(card["checkpointIds"])
-        if not card["title"]:
-            first_action = card["checkpoints"][0].get("action", "edit") if card["checkpoints"] else "edit"
-            prompt_title = (
-                summarize_turn_prompt(card.get("turnPrompt") or "", max_len=80, max_width=80)
-                if first_action != "pre-restore" else ""
-            )
-            card["title"] = prompt_title or _format_synthetic_title(seen_files, str(first_action))
-        sort_ts = _parse_iso_ts(card.get("updatedAt") or card.get("createdAt"))
-        card["_sortTs"] = sort_ts
-        card.pop("_startTs", None)
-        card.pop("_endTs", None)
-        card.pop("_oldestTs", None)
-        card.pop("_newestTs", None)
-        all_cards.append(card)
+    all_cards = [_finalize_timeline_card(card) for card in [*task_cards, *synthetic_cards]]
 
     # Active tasks pinned at top, then newest first
     all_cards.sort(key=lambda c: (1 if c["isActive"] else 0, c["_sortTs"]), reverse=True)

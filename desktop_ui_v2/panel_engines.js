@@ -685,7 +685,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     }
   }
 
-  function renderMultiEngineDrawerHtml() {
+  function renderMultiEngineDrawerHtml(aiCard) {
     const cfg = state.meConfig || {};
     const webCollabOn = (cfg.geminiWebEnabled !== false) || (cfg.copilotWebEnabled !== false);
     const statusPill = (id, on) => `<span class="pill ${on ? "ok" : ""}" id="${id}">${esc(on ? t("plugins.loaded") : t("plugins.closed"))}</span>`;
@@ -925,6 +925,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </div>
                 </div>
               </details>
+              ${aiCard}
               <div class="tp-sub-row">
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.gitAutoCommitTip"))}">
                   <div class="tp-sub-title">
@@ -975,7 +976,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
             </div>`;
   }
 
-  function renderMultiEngineCard(pl, isOn, renderPermCapsule) {
+  function renderMultiEngineCard(pl, isOn, renderPermCapsule, aiCard = "") {
     const exp = Boolean(state.meExpanded);
     const label = exp ? t("eng.collapse") : t("eng.expand");
     const descTip = pl.description || pl.permissionKey || "";
@@ -999,7 +1000,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         </div>
       </div>
       <div class="me-drawer-slot" id="me-drawer-slot" ${exp ? "" : "inert"}>
-        <div class="me-drawer-clip">${renderMultiEngineDrawerHtml()}</div>
+        <div class="me-drawer-clip">${renderMultiEngineDrawerHtml(aiCard)}</div>
       </div>
     </div>`;
   }

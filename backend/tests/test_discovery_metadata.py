@@ -67,17 +67,17 @@ class DiscoveryMetadataTests(unittest.TestCase):
             self.assertEqual("window_screenshot" in tools, sys.platform == "win32")
             self.assertEqual("list_windows" in tools, sys.platform == "win32")
             expected_keywords = {
-                "file_access_scope": ("local code", "prefer over cloud workspace"),
+                "file_access_scope": ("项目、路径或可用任务未知", "目标已明确时可跳过"),
                 "project_inspect": ("read_symbols", "grep_queries"),
-                "list_directory": ("local directory", "project_inspect"),
-                "read_file": ("local file", "project_inspect"),
-                "read_image": ("local project image", "window_screenshot"),
-                "write_file": ("local file", "overwrite=true"),
-                "apply_patch": ("local project file", "Diff approval"),
+                "list_directory": ("local directory", "exact byte sizes"),
+                "read_file": ("按字节范围", "next_offset"),
+                "read_image": ("本地项目图片", "window_screenshot"),
+                "write_file": ("整文件替换", "overwrite=true"),
+                "apply_patch": ("局部修改单个", "dry_run"),
                 "git_read": ("local repository", "status, log, diff"),
                 "git_exec": ("local repository", "git_ship"),
                 "git_ship": ("Stage explicit paths", "commit"),
-                "run_command": ("local project directory", "local approval"),
+                "run_command": ("通用 Shell", "run_checks", "run_task"),
                 "run_task": ("local project task", "job_id"),
             }
             for name, phrases in expected_keywords.items():
@@ -228,9 +228,8 @@ class DiscoveryMetadataTests(unittest.TestCase):
     def test_collab_instructions_toggle_and_compact_session_id_desc(self):
         with_collab = server_instructions("win32", include_collab=True)
         without_collab = server_instructions("win32", include_collab=False)
-        self.assertIn("LocalPilot 协作约定", with_collab)
-        self.assertNotIn("LocalPilot 协作约定", without_collab)
-        self.assertGreater(len(with_collab), len(without_collab))
+        self.assertEqual(with_collab, without_collab)
+        self.assertNotIn("LocalPilot 协作约定", with_collab)
 
         mcp = ProtectedMCP("demo")
 

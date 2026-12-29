@@ -86,6 +86,10 @@ class ProtectedMCP(FastMCP):
         hidden_legacy = self._hidden_legacy_tools({tool.name for tool in tools})
         if hidden_legacy:
             tools = [tool for tool in tools if tool.name not in hidden_legacy]
+        from .gembridge_ext.tool_descriptions import render_tool_descriptions
+
+        permissions = getattr(self, "permissions", None)
+        tools = render_tool_descriptions(tools, permissions.store.directory if permissions else None)
         receipt = {
             "required": ["id", "status", "next"],
             "properties": {
@@ -810,6 +814,12 @@ class Permissions:
                     if not cur_sess or cur_sess["revision"] != session["revision"]:
                         raise PermissionError(self._text("permission.session_changed_abort"))
 
+        try:
+            from .gembridge_ext.multi_engine.pilot_policy import resolve_turn_reminder_key
+            turn_key = resolve_turn_reminder_key(session=session)
+        except Exception:
+            turn_key = ""
+
         context = active_call.set((cid, scope, revision))
         sess_ctx = current_session.set(session)
         plugin_tool = self.plugins.tools.get(name)
@@ -844,6 +854,7 @@ class Permissions:
             from .gembridge_ext.multi_engine.delegate_guard import attach_tool_pilot_guards
             raw = attach_tool_pilot_guards(
                 self.store.directory, tool_name=name, args=args, scope=scope, raw=raw, session=session, tool=tool,
+                turn_key=turn_key,
             )
         except Exception:
             pass

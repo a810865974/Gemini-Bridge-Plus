@@ -485,6 +485,17 @@ def _count_unified_diff_lines(diff_text: str) -> int:
     )
 
 
+def _claim_audit_hint(state_dir, session, turn_key):
+    try:
+        modes = _pilot_policy.effective_scout_modes(state_dir)
+    except Exception:
+        modes = False, "off", "off"
+    ready, _, audit = modes
+    if _claim_turn_slot(_SEEN_SELF_AUDIT_KEYS, (ready, audit), session=session, turn_key=turn_key):
+        return _pilot_policy.build_host_self_audit_hint(state_dir, modes=modes)
+    return ""
+
+
 def attach_write_tool_pilot_guard(
     state_dir: Path, *, tool_name: str, args: dict[str, Any] | None,
     scope: Any, raw: Any, session: Any = None, turn_key: str | None = None,
@@ -510,8 +521,8 @@ def attach_write_tool_pilot_guard(
         parts = [raw]
         if _claim_turn_slot(_SEEN_PILOT_GUARD_VALUES, wm, session=session, turn_key=turn_key):
             parts.append(wm)
-        if audit_decision == "needed" and _claim_turn_slot(_SEEN_SELF_AUDIT_KEYS, True, session=session, turn_key=turn_key):
-            parts.append(HOST_SELF_AUDIT_HINT)
+        if audit_decision == "needed" and (hint := _claim_audit_hint(state_dir, session, turn_key)):
+            parts.append(hint)
         return "\n".join(parts)
 
     if not isinstance(raw, dict):
@@ -570,8 +581,8 @@ def attach_write_tool_pilot_guard(
         _, audit_decision = classify_closed_loop_review(
             "smart", changed_files=changed_paths, diff_lines=diff_lines, gemini_web_enabled=True,
         )
-        if audit_decision == "needed" and _claim_turn_slot(_SEEN_SELF_AUDIT_KEYS, True, session=session, turn_key=turn_key):
-            raw["selfAuditHint"] = HOST_SELF_AUDIT_HINT
+        if audit_decision == "needed" and (hint := _claim_audit_hint(state_dir, session, turn_key)):
+            raw["selfAuditHint"] = hint
     return raw
 
 
@@ -587,11 +598,15 @@ def attach_turn_first_call_reminder(
 def attach_tool_pilot_guards(
     state_dir: Path | None, *, tool_name: str, args: dict[str, Any] | None,
     scope: Any, raw: Any, session: Any = None, tool: Any = None,
+    turn_key: str | None = None,
 ) -> Any:
+    if turn_key is None:
+        turn_key = _pilot_policy.resolve_turn_reminder_key(session=session)
     raw = attach_write_tool_pilot_guard(
         state_dir, tool_name=tool_name, args=args, scope=scope, raw=raw, session=session,
+        turn_key=turn_key,
     )
     schema = getattr(getattr(tool, "fn_metadata", None), "output_schema", None)
     if isinstance(schema, dict) and schema.get("additionalProperties") is False:
         return raw
-    return attach_turn_first_call_reminder(state_dir, raw=raw, session=session)
+    return attach_turn_first_call_reminder(state_dir, raw=raw, session=session, turn_key=turn_key)

@@ -358,6 +358,7 @@ class CheckpointStore:
                 "project": rec.get("project", ""),
                 **{key: rec[key] for key in ("chatId", "chatTitle", "turnId", "turnPrompt") if rec.get(key)},
                 "fileCount": len(files),
+                "finalized": bool(files) and all("after_sha256" in f for f in files),
                 "files": [
                     {"path": f["path"], "existed": bool(f.get("existed", True)), "size": int(f.get("size", 0))}
                     for f in files

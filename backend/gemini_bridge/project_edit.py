@@ -864,7 +864,7 @@ def add_edit_tools(mcp, projects):
     def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
                    max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
                    project: str | None = None, worktree: str | None = None) -> dict:
-        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
+        """按行读取单个 UTF-8 文件，返回原文、next_line 和用于补丁校验的整文件 sha256。"""
         _, _, checkout = projects.select(project, worktree)
         return lines_at(projects.path(checkout, path), start_line, max_lines)
 
@@ -873,7 +873,7 @@ def add_edit_tools(mcp, projects):
         files: Annotated[list[FilePage], Field(min_length=1, max_length=12)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict:
-        """Batch-read up to 12 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each result includes its full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
+        """批量读取项目内 UTF-8 文件的指定行段，逐项返回行号、next_line 和整文件 sha256，失败项单独报错。"""
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -881,7 +881,7 @@ def add_edit_tools(mcp, projects):
                     expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None,
                     dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
                     project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (preferred for single-file edits; prompts local Diff approval); all edits refer to the original. Both expected_sha256 (optional; accepts 12–64 hex prefix when provided) and start_line (optional soft anchor for disambiguation) may be omitted when old_text is unambiguous. Rejects stale hashes, ambiguous or overlapping matches; runs zero-subprocess in-memory syntax pre-check for Python/JSON (syntax_check=off|warn|strict, default warn); dry_run previews the unified diff."""
+        """局部修改单个已有文件，按原文将 old_text 精确替换为 new_text。可用 start_line 消歧、expected_sha256 前缀校验版本。拒绝歧义或重叠，dry_run 仅预览差异。syntax_check 适用于 Python/JSON。"""
         project_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run,
@@ -894,11 +894,7 @@ def add_edit_tools(mcp, projects):
         dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
-        Match exact old_text; optional start_line disambiguates matches and 12–64 hex expected_sha256 verifies file version. dry_run previews only.
-        Runs zero-subprocess in-memory Python/JSON syntax pre-check (syntax_check=off|warn|strict, default warn).
-        Example files: [{"path":"a.py","expected_sha256":"<sha>","edits":[{"old_text":"x","new_text":"y","start_line":10}]}].
-        Validation failure writes nothing; publish failure attempts rollback."""
+        """批量局部修改已有 UTF-8 文件。按原文匹配 old_text，可用 start_line 消歧、expected_sha256 校验版本。dry_run 仅预览。校验失败不写入，发布失败尝试回滚。"""
         return await asyncio.to_thread(
             _patch_batch, projects, files, dry_run, project, worktree, syntax_check=syntax_check,
         )
@@ -908,7 +904,5 @@ def add_edit_tools(mcp, projects):
         files: Annotated[list[WriteFile], Field(min_length=1, max_length=6), AfterValidator(_limit_batch_bytes)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Write 1–6 local UTF-8 files (96 KiB/file, 256 KiB total).
-        Batch validation failure writes nothing; existing files require overwrite=true.
-        Per-file failure does not roll back other successful writes."""
+        """批量新建或整文件替换 UTF-8 文件。替换需逐项指定 overwrite=true。批量校验失败不写入，单项写入失败不回滚其他成功项。"""
         return await asyncio.to_thread(_write_batch, projects, files, project, worktree)
