@@ -8,6 +8,7 @@ import html
 from pathlib import Path
 import os
 import re
+import threading
 import time
 from typing import Any
 import uuid
@@ -737,6 +738,11 @@ def compact_command_output(
     }
 
 
+_SPILL_CLEANUP_LOCK = threading.Lock()
+_SPILL_CLEANUP_LAST: dict[str, tuple[float, int]] = {}
+_SPILL_CLEANUP_INTERVAL_SEC = 60.0
+
+
 def spill_long_output(
     stdout: str,
     stderr: str,
@@ -755,13 +761,25 @@ def spill_long_output(
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         now = time.time()
-        cutoff = now - max(1, int(retention_hours)) * 3600
-        for old in target_dir.glob("cmd_*.log"):
-            try:
-                if old.stat().st_mtime < cutoff:
-                    old.unlink(missing_ok=True)
-            except OSError:
-                pass
+        eff_retention = max(1, int(retention_hours))
+        dir_key = str(target_dir)
+        mono_now = time.monotonic()
+        should_clean = False
+        with _SPILL_CLEANUP_LOCK:
+            prev = _SPILL_CLEANUP_LAST.get(dir_key)
+            if prev is None or (mono_now - prev[0]) >= _SPILL_CLEANUP_INTERVAL_SEC or eff_retention < prev[1]:
+                if len(_SPILL_CLEANUP_LAST) >= 64 and dir_key not in _SPILL_CLEANUP_LAST:
+                    _SPILL_CLEANUP_LAST.clear()
+                _SPILL_CLEANUP_LAST[dir_key] = (mono_now, eff_retention)
+                should_clean = True
+        if should_clean:
+            cutoff = now - eff_retention * 3600
+            for old in target_dir.glob("cmd_*.log"):
+                try:
+                    if old.stat().st_mtime < cutoff:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
         fname = f"cmd_{int(now * 1000)}_{uuid.uuid4().hex[:6]}.log"
         log_path = target_dir / fname
         parts: list[str] = []

@@ -420,6 +420,7 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         && (!locateTarget.chatId || !item.chat_id || item.chat_id === locateTarget.chatId);
       let found;
       do {
+        const prevStart = start;
         const data = await call("timeline", {
           ...filter, view: "timeline", summarizedOnly: true, groupByCard: true, limit: PAGE, offset: start
         });
@@ -429,6 +430,10 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         const batch = data.items.filter(x => x.digest?.status === "ready" && x.digest.digest);
         next.push(...batch);
         if (keys.length) found = batch.find(matches);
+        if (start <= prevStart) {
+          more = false;
+          break;
+        }
       } while (more && (keys.length ? !found && start < PAGE * 20
         : start < offset || (live && activeCardId && !next.some(x => cardId(x) === activeCardId))));
       if (!isSearching()) {
@@ -449,6 +454,9 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         syncHeaderDay(dialog);
       }
       if (found) highlightEntry(dialog, items.indexOf(found));
+      else if (keys.length && more && start >= PAGE * 20) {
+        toast(state.lang === "en" ? "Target entry not found within first 20 pages" : "未在前 20 页记录中找到目标条目");
+      }
     } catch (err) {
       if (!current()) return;
       if (live) return console.warn("memory.timeline", err);

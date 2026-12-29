@@ -1,6 +1,8 @@
 """Minimal config shim for verbatim GemBridge mcp_hub.py & mcp_discovery.py."""
 from __future__ import annotations
 
+import copy
+import json
 import os
 from pathlib import Path
 import re
@@ -24,19 +26,44 @@ DEFAULT_TOKEN_POLICY: dict[str, bool] = {
 }
 FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary", "hudCardTitle", "diffSemanticDigest"})
 _TOKEN_POLICY_LOCK = threading.RLock()
+_TOKEN_POLICY_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, bool]]] = {}
 
 
 def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
     """Load persisted token-saving / compression policy (defaults to precision-first: enabled=False)."""
     base = (directory if directory is not None else state_dir()).resolve()
+    p = base / TOKEN_POLICY_FILENAME
+    key = str(p)
     with _TOKEN_POLICY_LOCK:
-        raw = read_json(base / TOKEN_POLICY_FILENAME, {})
+        sig_ok = True
+        try:
+            st = p.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            sig = None
+        except OSError:
+            sig = None
+            sig_ok = False
+        cached = _TOKEN_POLICY_CACHE.get(key) if sig_ok else None
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+        parse_ok = True
+        if sig is None and sig_ok:
+            raw: object = {}
+        else:
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+                parse_ok = False
         out = dict(DEFAULT_TOKEN_POLICY)
         if isinstance(raw, dict):
             for k in DEFAULT_TOKEN_POLICY:
                 if k in raw:
                     out[k] = bool(raw[k])
-        return out
+        if sig_ok and parse_ok:
+            _TOKEN_POLICY_CACHE[key] = (sig, out)
+        return copy.deepcopy(out)
 
 
 def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[str, bool | list[str]]:
@@ -55,6 +82,12 @@ def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[
         p = base / TOKEN_POLICY_FILENAME
         p.parent.mkdir(parents=True, exist_ok=True)
         write_json(p, cur)
+        key = str(p)
+        try:
+            st = p.stat()
+            _TOKEN_POLICY_CACHE[key] = ((st.st_mtime_ns, st.st_size), dict(cur))
+        except OSError:
+            _TOKEN_POLICY_CACHE.pop(key, None)
         if blocked:
             return {**cur, "blockedByModelGate": blocked}
         return cur

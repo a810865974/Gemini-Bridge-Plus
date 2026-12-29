@@ -292,9 +292,25 @@ def _merge_card_and_turn_state(card_row: dict[str, Any] | None, turn_row: dict[s
 
 def list_card_sync_states(state_dir: Path, chat_id: str, card_ids=None) -> list[dict]:
     cid = str(chat_id or "").strip()
-    if card_ids is not None and not tuple(card_ids):
+    card_id_list = list(card_ids) if card_ids is not None else None
+    if card_id_list is not None and not card_id_list:
         return []
-    card_rows = {r["card_id"]: r for r in _read(state_dir, "SELECT * FROM card_sync WHERE chat_id=?", (cid,))}
+    if card_id_list is not None:
+        uniq_ids = list(dict.fromkeys(str(c) for c in card_id_list if c))
+        if not uniq_ids:
+            return []
+        card_rows: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(uniq_ids), 400):
+            chunk = uniq_ids[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in _read(
+                state_dir,
+                f"SELECT * FROM card_sync WHERE chat_id=? AND card_id IN ({ph})",  # noqa: S608
+                (cid, *chunk),
+            ):
+                card_rows[r["card_id"]] = r
+    else:
+        card_rows = {r["card_id"]: r for r in _read(state_dir, "SELECT * FROM card_sync WHERE chat_id=?", (cid,))}
     tjobs = turn_jobs.read_turn_jobs(state_dir, cid)
     by_rid = {j["rid"]: j for j in tjobs if j.get("rid")}
     by_card = {j["card_id"]: j for j in tjobs if j.get("card_id")}
@@ -328,9 +344,9 @@ def list_card_sync_states(state_dir: Path, chat_id: str, card_ids=None) -> list[
                 return _compatible(by_rid.get(turn_jobs.normalize_job_rid(mapped_rid, chat_id=cid)))
         return None
 
-    if card_ids is not None:
+    if card_id_list is not None:
         result = []
-        for card in card_ids:
+        for card in card_id_list:
             c_row = card_rows.get(card)
             t_row = find_turn_job(card, c_row)
             if c_row is not None or t_row is not None:
@@ -495,30 +511,63 @@ def mark_card_partial(state_dir: Path, chat_id: str, card_id: str, reason: str, 
               expected=row["attempt_id"] if row else None)
 
 
+def set_cards_has_more_history(
+    directory: Path,
+    chat_id: str,
+    updates: dict[str, bool],
+    *,
+    attempt_id: str | int | None = None,
+) -> int:
+    """Batch-persist has_more_history flags in one transaction without disturbing syncing rows."""
+    if not chat_id or not updates:
+        return 0
+    cleaned = {str(cid): bool(flag) for cid, flag in updates.items() if cid and not str(cid).startswith("turn:")}
+    if not cleaned:
+        return 0
+    changed = 0
+    now = time.time()
+    exp_attempt = None if attempt_id is None else str(attempt_id)
+    with _write(directory) as conn:
+        keys = list(cleaned.keys())
+        existing: dict[str, Any] = {}
+        for i in range(0, len(keys), 400):
+            chunk = keys[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT * FROM card_sync WHERE chat_id=? AND card_id IN ({ph})",  # noqa: S608
+                (chat_id, *chunk),
+            ).fetchall():
+                existing[r["card_id"]] = r
+        for card_id, flag in cleaned.items():
+            row = existing.get(card_id)
+            if row and row["status"] == "syncing":
+                continue
+            if exp_attempt is not None and (not row or str(row["attempt_id"] or "") != exp_attempt):
+                continue
+            if row and _row_flag(row, "has_more_history") == flag:
+                continue
+            _save(
+                conn, chat_id, card_id, row["status"] if row else "done", now,
+                target=row["target_turn_id"] if row else "",
+                reason=row["reason"] if row else "",
+                count=row["attempt_count"] if row else 0,
+                due=row["next_attempt_at"] if row else 0,
+                lease=row["lease_until"] if row else 0,
+                token=row["attempt_id"] if row else "",
+                manual=_row_flag(row, "manual"),
+                has_more=flag,
+                load_older=_row_flag(row, "load_older"),
+                pending_attachments=_row_str(row, "pending_attachments"),
+                expected=row["attempt_id"] if row else None,
+            )
+            changed += 1
+    return changed
+
+
 def set_card_has_more_history(state_dir: Path, chat_id: str, card_id: str, has_more: bool) -> None:
     """Persist has_more_history flag for a card without disturbing active turn jobs."""
-    if not chat_id or not card_id or card_id.startswith("turn:"):
-        return
-    flag = bool(has_more)
-    with _write(state_dir) as conn:
-        row = _lookup(conn, chat_id, card_id)
-        if row and row["status"] == "syncing":
-            return
-        if row and _row_flag(row, "has_more_history") == flag:
-            return
-        status = row["status"] if row else "done"
-        _save(conn, chat_id, card_id, status, time.time(),
-              target=row["target_turn_id"] if row else "",
-              reason=row["reason"] if row else "",
-              count=row["attempt_count"] if row else 0,
-              due=row["next_attempt_at"] if row else 0,
-              lease=row["lease_until"] if row else 0,
-              token=row["attempt_id"] if row else "",
-              manual=_row_flag(row, "manual"),
-              has_more=flag,
-              load_older=_row_flag(row, "load_older"),
-              pending_attachments=_row_str(row, "pending_attachments"),
-              expected=row["attempt_id"] if row else None)
+    if chat_id and card_id and not card_id.startswith("turn:"):
+        set_cards_has_more_history(state_dir, chat_id, {card_id: bool(has_more)})
 
 
 def next_due(directory) -> float | None:
@@ -599,10 +648,15 @@ def claim_batch(directory, now, wait_reason, *, fallback=30.0) -> list[dict]:
         for source, _, _, row in candidates:
             cid = str(row["chat_id"])
             if source == "turn_job":
-                card = str(row["card_id"] or "")
                 want_older = False
-                later = False if (row["manual"] or row["status"] == "retrying") else turn_jobs.has_later_card(conn, cid, card)
-                want_targeted = bool(row["manual"] or row["status"] == "retrying" or later)
+                if batch_key is not None and (cid != batch_key[0] or want_older != batch_key[1]):
+                    continue
+                is_forced_target = bool(row["manual"] or row["status"] == "retrying")
+                if batch_key is not None and not batch_key[2] and is_forced_target:
+                    continue
+                card = str(row["card_id"] or "")
+                later = False if is_forced_target else turn_jobs.has_later_card(conn, cid, card)
+                want_targeted = bool(is_forced_target or later)
                 row_key = (cid, want_older, want_targeted)
                 if batch_key is not None and row_key != batch_key:
                     continue
@@ -614,9 +668,14 @@ def claim_batch(directory, now, wait_reason, *, fallback=30.0) -> list[dict]:
                     batch_key = row_key
                 continue
 
-            card = str(row["card_id"])
             want_older = _row_flag(row, "load_older")
-            want_targeted = bool(row["manual"] or row["status"] == "retrying" or turn_jobs.has_later_card(conn, cid, card))
+            if batch_key is not None and (cid != batch_key[0] or want_older != batch_key[1]):
+                continue
+            is_forced_target = bool(row["manual"] or row["status"] == "retrying")
+            if batch_key is not None and not batch_key[2] and is_forced_target:
+                continue
+            card = str(row["card_id"])
+            want_targeted = bool(is_forced_target or turn_jobs.has_later_card(conn, cid, card))
             row_key = (cid, want_older, want_targeted)
             if batch_key is not None and row_key != batch_key:
                 continue

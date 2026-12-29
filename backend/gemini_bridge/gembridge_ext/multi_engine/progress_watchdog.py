@@ -1,9 +1,9 @@
 """Minimal high-SNR runtime watchdog for multi-engine delegation.
 
-3 physical circuit breakers (+ explicit-edit A->B->A churn check):
+2 active physical circuit breakers (+ explicit-edit A->B->A churn check):
 1. error_loop: same command + same normalized error fingerprint fails 3x in a row with 0 file changes.
 2. repeat_loop: identical operations or short cycles repeat with 0 file changes.
-3. hard_fuse: write-only loose disaster step fuse max(120, 20 + 6 * max(1, len(declared_targets))) (non-reasoning only).
+(Optional hard_step_fuse defaults to 0 / disabled unless explicitly configured.)
 """
 from __future__ import annotations
 
@@ -173,8 +173,8 @@ class ProgressLeaseWatchdog:
         self.error_loop_limit: int = max(2, int(error_loop_limit))
         self.repeat_loop_limit: int = max(2, int(repeat_loop_limit))
         self.readonly: bool = bool(readonly)
-        # Only write tasks enforce a cumulative step hard_fuse; readonly tasks rely on loop/error detection.
-        self.hard_step_fuse: int = 0 if self.readonly else max(120, 20 + 6 * max(1, len(self.declared_targets)))
+        # Cumulative step hard_fuse disabled (0 = unlimited); rely on error/repeat loop detection.
+        self.hard_step_fuse: int = 0
 
         self.steps: int = 0
         self.last_input_tokens: int = 0
@@ -206,7 +206,7 @@ class ProgressLeaseWatchdog:
         return dec
 
     def _check_hard_fuse(self) -> TripDecision:
-        if self.readonly:
+        if self.readonly or self.hard_step_fuse <= 0:
             return TripDecision(False)
         if self.steps >= self.hard_step_fuse:
             return self._trip("hard_fuse", f"非推理步数达到灾难兜底上限（{self.steps}/{self.hard_step_fuse} 步），强制熔断以防死锁。")

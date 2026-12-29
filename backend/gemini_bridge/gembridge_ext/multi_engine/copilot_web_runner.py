@@ -39,11 +39,13 @@ async def _ensure_copilot_chrome(
     port: int,
     *,
     cancel_event: asyncio.Event | None = None,
-    timeout_s: float = 600.0,
+    timeout_s: float = 0.0,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[bool, float]:
     """Ensure Chrome CDP is running; returns (cancelled, remaining_timeout_s)."""
     t0 = time.monotonic()
+    has_limit = bool(timeout_s and timeout_s > 0.0)
+    wait_limit = max(0.5, timeout_s) if has_limit else None
     pool_cfg = _build_copilot_pool_config(cfg, port)
     ensure_task = asyncio.create_task(ensure_chrome_running(pool_cfg))
     cancel_waiter: asyncio.Task[bool] | None = None
@@ -52,7 +54,7 @@ async def _ensure_copilot_chrome(
             cancel_waiter = asyncio.create_task(cancel_event.wait())
             done, _ = await asyncio.wait(
                 {ensure_task, cancel_waiter},
-                timeout=max(0.5, timeout_s),
+                timeout=wait_limit,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_waiter in done or cancel_event.is_set():
@@ -61,7 +63,7 @@ async def _ensure_copilot_chrome(
                     await ensure_task
                 except (asyncio.CancelledError, Exception):
                     pass
-                return True, max(0.0, timeout_s - (time.monotonic() - t0))
+                return True, (max(0.0, timeout_s - (time.monotonic() - t0)) if has_limit else 0.0)
             if ensure_task not in done:
                 ensure_task.cancel()
                 try:
@@ -71,7 +73,7 @@ async def _ensure_copilot_chrome(
                 raise TimeoutError("Chrome 冷启动超时")
             started = ensure_task.result()
         else:
-            started = await asyncio.wait_for(ensure_task, timeout=max(0.5, timeout_s))
+            started = await asyncio.wait_for(ensure_task, timeout=wait_limit)
     finally:
         if cancel_waiter is not None and not cancel_waiter.done():
             cancel_waiter.cancel()
@@ -82,7 +84,7 @@ async def _ensure_copilot_chrome(
     if started and on_progress:
         on_progress(f"已后台启动 Chrome（端口 {port}），正在打开 Copilot...")
     elapsed = time.monotonic() - t0
-    rem = max(1.0, timeout_s - elapsed) if elapsed >= 0.05 else timeout_s
+    rem = (max(1.0, timeout_s - elapsed) if elapsed >= 0.05 else timeout_s) if has_limit else 0.0
     return False, rem
 
 
@@ -190,8 +192,8 @@ async def run_copilot_web_consult(
     """Run a single read-only consultation turn on Microsoft Copilot Web via CDP."""
     cfg = config if isinstance(config, dict) else {}
     port = int(cfg.get("geminiWebPort") or DEFAULT_CDP_PORT)
-    stall_s = float(cfg.get("geminiWebStallTimeoutSec") or 90)
-    eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else 600.0
+    stall_s = float(cfg.get("geminiWebStallTimeoutSec") or 0.0)
+    eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else 0.0
     raw_targets = {str(f or "").strip() for f in (target_files or [])}
     attach_repo = bool(project_root is not None and "__NO_REPO_PDF__" not in raw_targets)
 

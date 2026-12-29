@@ -706,9 +706,10 @@ class CopilotWebDriver:
 
     _LOOP_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = WeakKeyDictionary()
 
-    def __init__(self, *, port: int = DEFAULT_CDP_PORT, stall_timeout_s: float = 90.0) -> None:
+    def __init__(self, *, port: int = DEFAULT_CDP_PORT, stall_timeout_s: float = 0.0) -> None:
         self.port = int(port or DEFAULT_CDP_PORT)
-        self.stall_timeout_s = max(20.0, float(stall_timeout_s or 90.0))
+        raw_stall = float(stall_timeout_s or 0.0)
+        self.stall_timeout_s = 0.0 if raw_stall <= 0.0 else max(20.0, raw_stall)
         self._last_turn_has_downloads = False
 
     def _lock(self) -> asyncio.Lock:
@@ -1015,8 +1016,14 @@ class CopilotWebDriver:
                     return {"ok": False, "reason": "deadline_exceeded"}
                 await cdp.send("DOM.setFileInputFiles", {"nodeId": nid, "files": resolved}, timeout=set_t)
             stems = [Path(f).stem.lower() for f in resolved]
+            total_bytes = 0
+            for f in resolved:
+                try:
+                    total_bytes += Path(f).stat().st_size
+                except OSError:
+                    pass
             return await wait_for_upload_ready(
-                cdp, stems, monitor, cancel_event=cancel_event, deadline=deadline,
+                cdp, stems, monitor, total_bytes=total_bytes, cancel_event=cancel_event, deadline=deadline,
                 on_progress=on_progress, sleep_fn=_sleep_or_cancel,
             )
 
@@ -1117,7 +1124,7 @@ class CopilotWebDriver:
     ) -> tuple[str, str, str, str, str]:
         """Return (status, text, model_label, latest_url, error)."""
         self._last_turn_has_downloads = False
-        deadline = time.monotonic() + timeout_s
+        deadline = (time.monotonic() + timeout_s) if (timeout_s and timeout_s > 0.0) else float("inf")
         last_thinking = ""
         last_activity_sig = ""
         last_activity_report_ts = 0.0
@@ -1223,14 +1230,15 @@ class CopilotWebDriver:
                         st_ctx["last_change"] = change_ts if change_ts is not None else time.monotonic()
             now = time.monotonic()
             unchanged_s = max(0.0, now - st_ctx["last_change"])
-            eff_stall_s = max(self.stall_timeout_s, 240.0) if generating else self.stall_timeout_s
-            if unchanged_s >= eff_stall_s:
-                if await self._refresh_if_omitted(
-                    cdp, baseline_count=baseline_count, prev_text=prev_text, deadline=deadline,
-                    cancel_event=cancel_event, was_generating=generating, state=st_ctx, on_text=on_text,
-                ):
-                    continue
-                return "stalled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
+            if self.stall_timeout_s > 0.0:
+                eff_stall_s = max(self.stall_timeout_s, 240.0) if generating else self.stall_timeout_s
+                if unchanged_s >= eff_stall_s:
+                    if await self._refresh_if_omitted(
+                        cdp, baseline_count=baseline_count, prev_text=prev_text, deadline=deadline,
+                        cancel_event=cancel_event, was_generating=generating, state=st_ctx, on_text=on_text,
+                    ):
+                        continue
+                    return "stalled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
             poll_s = _compute_poll_interval(
                 is_new_turn=is_new_turn, changed=changed, generating=generating,
                 near_done=st_ctx["settled_since"] is not None or done_toolbar,
@@ -1392,11 +1400,20 @@ class CopilotWebDriver:
                     reason = str(up_res.get("reason") or "")
                     if reason == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
                         return cancelled()
-                    if reason in ("deadline_exceeded", "upload_max_timeout"):
+                    if reason == "deadline_exceeded":
                         return timed_out(str(st0.get("url") or tab["url"]))
+                    if reason == "upload_max_timeout":
+                        return CopilotWebResult(
+                            status="timeout",
+                            error="Copilot 附件上传超时，已中止发送以避免干等。",
+                            tab_id=tab_id,
+                            url=str(st0.get("url") or tab["url"]),
+                            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                        )
+                    err_detail = "上传网络请求失败" if reason == "upload_network_failed" else (reason or "上传未就绪")
                     return CopilotWebResult(
                         status="error",
-                        error=f"Copilot 附件上传未就绪（{reason}，无上传活动超时），已中止发送以避免干等。",
+                        error=f"Copilot 附件上传未就绪（{err_detail}），已中止发送以避免干等。",
                         tab_id=tab_id,
                         url=str(st0.get("url") or tab["url"]),
                         elapsed_ms=int((time.perf_counter() - t0) * 1000),
@@ -1459,7 +1476,7 @@ class CopilotWebDriver:
         files: list[str | Path] | None = None,
         attach_repo_root: str | Path | None = None,
         attach_target_files: list[str] | None = None,
-        timeout_s: float = 600.0,
+        timeout_s: float = 0.0,
         cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_text: Callable[[str], None] | None = None,
@@ -1470,37 +1487,35 @@ class CopilotWebDriver:
             raise ValueError("prompt cannot be empty.")
 
         t0 = time.perf_counter()
-        total_deadline = time.monotonic() + timeout_s
+        total_deadline = (time.monotonic() + timeout_s) if (timeout_s and timeout_s > 0.0) else float("inf")
         tab_id = ""
         status = ""
 
         def cancelled() -> CopilotWebResult:
-            return CopilotWebResult(
-                status="cancelled", tab_id=tab_id, elapsed_ms=int((time.perf_counter() - t0) * 1000),
-            )
+            return CopilotWebResult(status="cancelled", tab_id=tab_id, elapsed_ms=int((time.perf_counter() - t0) * 1000))
 
         def timed_out(url: str = "") -> CopilotWebResult:
             nonlocal status
             status = "timeout"
             return CopilotWebResult(
-                status="timeout",
-                error=f"Copilot 响应超时（>{int(timeout_s)}s）",
-                tab_id=tab_id,
-                url=url,
-                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                status="timeout", error=f"Copilot 响应超时（>{int(timeout_s)}s）",
+                tab_id=tab_id, url=url, elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
 
         if cancel_event is not None and cancel_event.is_set():
             return cancelled()
         lock = self._lock()
-        lock_remaining = total_deadline - time.monotonic()
-        if lock_remaining <= 0.0:
-            return timed_out()
-        try:
-            async with asyncio.timeout(lock_remaining):
-                await lock.acquire()
-        except TimeoutError:
-            return timed_out()
+        if total_deadline < float("inf"):
+            lock_remaining = total_deadline - time.monotonic()
+            if lock_remaining <= 0.0:
+                return timed_out()
+            try:
+                async with asyncio.timeout(lock_remaining):
+                    await lock.acquire()
+            except TimeoutError:
+                return timed_out()
+        else:
+            await lock.acquire()
         try:
             if cancel_event is not None and cancel_event.is_set():
                 return cancelled()
@@ -1560,7 +1575,7 @@ class CopilotWebDriver:
                         else:
                             status, text, model_label, latest_url, err = await self._wait_response(
                                 cdp, baseline_count=baseline_count, prev_text=prev_text,
-                                timeout_s=min(remaining, 240.0), cancel_event=cancel_event,
+                                timeout_s=(remaining if remaining < float("inf") else 0.0), cancel_event=cancel_event,
                                 on_progress=on_progress, on_text=on_text,
                             )
                 response_done = status == "ok"
@@ -1575,7 +1590,7 @@ class CopilotWebDriver:
                 if cancel_event is not None and cancel_event.is_set():
                     status, err = "cancelled", ""
                 elif status == "ok" and self._last_turn_has_downloads:
-                    dl_rem = max(3.0, min(15.0, total_deadline - time.monotonic()))
+                    dl_rem = 15.0 if total_deadline == float("inf") else max(3.0, min(15.0, total_deadline - time.monotonic()))
                     try:
                         downloaded_files = await extract_copilot_blob_downloads(cdp, timeout_s=dl_rem)
                     except Exception:

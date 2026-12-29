@@ -450,9 +450,20 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
 
         out_default, mock_default, ev_default = asyncio.run(_run_default())
         self.assertEqual(out_default["status"], "completed")
-        self.assertEqual(mock_default.call_args.kwargs["timeout_s"], 600.0)
+        self.assertEqual(mock_default.call_args.kwargs["timeout_s"], 0.0)
         self.assertEqual(mock_default.call_args.kwargs["model"], "deep")
         self.assertIs(mock_default.call_args.kwargs["cancel_event"], ev_default)
+
+        async def _slow_ensure(*_a, **_kw):
+            await asyncio.sleep(0.06)
+            return False
+
+        mock_slow = AsyncMock(return_value=ok_res)
+        with patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running", new=_slow_ensure), \
+             patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask", new=mock_slow):
+            out_slow = asyncio.run(run_copilot_web_consult(prompt="slow chrome launch", timeout_sec=0))
+        self.assertEqual(out_slow["status"], "completed")
+        self.assertEqual(mock_slow.call_args.kwargs["timeout_s"], 0.0)
 
         mock_explicit = AsyncMock(return_value=ok_res)
         with patch(
@@ -478,6 +489,25 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             out_cancelled = asyncio.run(run_copilot_web_consult(prompt="driver cancelled"))
         self.assertEqual(out_cancelled["status"], "interrupted")
         self.assertEqual(out_cancelled["errorKind"], "cancelled")
+
+    def test_upload_guard_failed_network_with_stuck_dom_busy_exits_fast(self):
+        from types import SimpleNamespace
+        from gemini_bridge.gembridge_ext.copilot_web import upload_guard
+
+        class _FakeCdp:
+            async def eval(self, _js, timeout=3.0):
+                return {"allPresent": False, "busy": True, "progressSig": "p:0"}
+
+        monitor, clock = SimpleNamespace(in_flight=set(), completed_chunks=0, failed_count=1), [100.0]
+        async def _fake_sleep(sec, _ev=None):
+            clock[0] += float(sec)
+            return False
+
+        with patch.object(upload_guard.time, "monotonic", side_effect=lambda: clock[0]):
+            res = asyncio.run(upload_guard.wait_for_upload_ready(_FakeCdp(), ["repo.pdf"], monitor, total_bytes=1024 * 1024, sleep_fn=_fake_sleep))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "upload_network_failed")
+        self.assertLess(clock[0] - 100.0, 10.0)
 
     def test_copilot_total_deadline_submit_cancel_and_graceful_partial_text(self):
         from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver, CopilotWebResult

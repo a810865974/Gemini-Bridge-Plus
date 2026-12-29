@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -184,7 +185,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             timeout_sec = float(timeout_raw)
         except (TypeError, ValueError):
             timeout_sec = 0.0
-    timeout_sec = 0.0 if (not math.isfinite(timeout_sec) or timeout_sec <= 0) else max(3.0, min(300.0, timeout_sec))
+    timeout_sec = 0.0 if (not math.isfinite(timeout_sec) or timeout_sec <= 0) else max(3.0, timeout_sec)
     precheck = src.get("delegatePrecheck", prev.get("delegatePrecheck", True))
 
     enabled = src.get("enabled", prev.get("enabled", True))
@@ -229,17 +230,49 @@ def _mask_secret(secret: str) -> str:
     return f"{s[:4]}...{s[-4:]}"
 
 
-def load_review_config(directory: Path) -> dict[str, Any]:
-    raw = read_json(directory / CONFIG_FILENAME, {})
-    raw = raw if isinstance(raw, dict) else {}
-    cfg = _sanitize_config(raw)
+_REVIEW_CFG_LOCK = threading.RLock()
+_REVIEW_CFG_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
+
+
+def _invalidate_review_config_cache(directory: Path) -> None:
+    with _REVIEW_CFG_LOCK:
+        _REVIEW_CFG_CACHE.pop(str((directory / CONFIG_FILENAME).resolve()), None)
+
+
+def _load_review_config_uncached(directory: Path, raw_override: Any = None) -> dict[str, Any]:
+    raw = read_json(directory / CONFIG_FILENAME, {}) if raw_override is None else raw_override
+    raw_d = raw if isinstance(raw, dict) else {}
+    cfg = _sanitize_config(raw_d)
     for key in ("configVersion", "verifiedFingerprint", "verifiedAt", "verifiedLatencyMs"):
-        default = DEFAULT_CONFIG[key]
-        value = raw.get(key)
-        cfg[key] = value if type(value) is type(default) else default
-    cfg["configVersion"] = max(1, cfg["configVersion"])
-    cfg["verifiedLatencyMs"] = max(0, cfg["verifiedLatencyMs"])
+        val, default = raw_d.get(key), DEFAULT_CONFIG[key]
+        cfg[key] = val if type(val) is type(default) else default
+    cfg["configVersion"], cfg["verifiedLatencyMs"] = max(1, cfg["configVersion"]), max(0, cfg["verifiedLatencyMs"])
     return cfg
+
+
+def load_review_config(directory: Path) -> dict[str, Any]:
+    p = (directory / CONFIG_FILENAME).resolve()
+    key = str(p)
+    with _REVIEW_CFG_LOCK:
+        sig_ok, parse_ok = True, True
+        try:
+            st = p.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            sig = None
+        except OSError:
+            sig, sig_ok = None, False
+        cached = _REVIEW_CFG_CACHE.get(key) if sig_ok else None
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        try:
+            raw: Any = {} if (sig is None and sig_ok) else json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw, parse_ok = {}, False
+        cfg = _load_review_config_uncached(directory, raw)
+        if sig_ok and parse_ok:
+            _REVIEW_CFG_CACHE[key] = (sig, cfg)
+        return dict(cfg)
 
 
 def _merge_config(existing: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -254,8 +287,9 @@ def _merge_config(existing: dict[str, Any], payload: dict[str, Any]) -> dict[str
 
 def save_review_config(directory: Path, payload: dict[str, Any]) -> dict[str, Any]:
     with _review_config_lock(directory):
-        cleaned = _merge_config(load_review_config(directory), payload)
+        cleaned = _merge_config(_load_review_config_uncached(directory), payload)
         write_json(directory / CONFIG_FILENAME, cleaned)
+        _invalidate_review_config_cache(directory)
     return get_public_review_config(cleaned)
 
 
@@ -619,7 +653,7 @@ def test_review_connection(directory: Path, override: dict[str, Any] | None = No
         ms = max(1, int((time.monotonic() - t0) * 1000))
 
     with _review_config_lock(directory):
-        current = load_review_config(directory)
+        current = _load_review_config_uncached(directory)
         if (
             current["configVersion"] != existing["configVersion"]
             or compute_config_fingerprint(current) != compute_config_fingerprint(existing)
@@ -637,10 +671,12 @@ def test_review_connection(directory: Path, override: dict[str, Any] | None = No
                 verifiedLatencyMs=ms,
             )
             write_json(directory / CONFIG_FILENAME, current)
+            _invalidate_review_config_cache(directory)
             message = f"Connected ({ms} ms · {cfg['model']})"
         elif current["verifiedFingerprint"] and compute_config_fingerprint(current) == fingerprint:
             current["verifiedFingerprint"] = ""
             write_json(directory / CONFIG_FILENAME, current)
+            _invalidate_review_config_cache(directory)
 
     if cfg["apiKey"]:
         message = message.replace(cfg["apiKey"], "***")

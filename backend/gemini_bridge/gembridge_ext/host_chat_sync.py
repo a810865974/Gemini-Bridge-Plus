@@ -297,14 +297,6 @@ def _stamp_older_timestamps(state_dir: Path, chat_id: str, turns: list[dict[str,
         for rgid in cards_for_rec:
             recorded_by_card.setdefault(rgid, set()).update(k for k in (rec["turn_hash"], rec["content_hash"]) if k)
     for gid, group_turns in by_card.items():
-        min_ts = earliest_card_turn_ts(state_dir, chat_id, gid)
-        if min_ts is not None:
-            prev_ts = prev_card_latest_ts(state_dir, chat_id, gid, min_ts)
-            upper_ts = min_ts
-        else:
-            prev_ts, upper_ts = neighbor_card_ts_bounds(state_dir, chat_id, gid)
-            if upper_ts is None:
-                continue
         card_recorded = recorded_by_card.get(gid, set())
         earlier = []
         for turn in group_turns:
@@ -316,6 +308,14 @@ def _stamp_older_timestamps(state_dir: Path, chat_id: str, turns: list[dict[str,
                 earlier.append(turn)
         if not earlier:
             continue
+        min_ts = earliest_card_turn_ts(state_dir, chat_id, gid)
+        if min_ts is not None:
+            prev_ts = prev_card_latest_ts(state_dir, chat_id, gid, min_ts)
+            upper_ts = min_ts
+        else:
+            prev_ts, upper_ts = neighbor_card_ts_bounds(state_dir, chat_id, gid)
+            if upper_ts is None:
+                continue
         total = len(earlier)
         step = (
             max(1e-6, min(0.001, (upper_ts - prev_ts) / (total + 1)))
@@ -562,9 +562,9 @@ async def _sync_post_attachment_states(
         await asyncio.to_thread(
             chat_sync_store.mark_card_partial, state_dir, chat_id, card, missing, rid=owner_rid,
         )
-    for card, has_more in has_more_map.items():
-        if card not in needs:
-            await asyncio.to_thread(chat_sync_store.set_card_has_more_history, state_dir, chat_id, card, has_more)
+    has_more_updates = {card: has_more for card, has_more in has_more_map.items() if card not in needs}
+    if has_more_updates:
+        await asyncio.to_thread(chat_sync_store.set_cards_has_more_history, state_dir, chat_id, has_more_updates)
 
 
 async def _sync_host_chat_impl(

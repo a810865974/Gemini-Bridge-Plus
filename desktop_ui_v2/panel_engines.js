@@ -493,7 +493,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWebAutoApproveMcp: prev.geminiWebAutoApproveMcp !== false,
       geminiWebMinSendIntervalSec: prev.geminiWebMinSendIntervalSec ?? 4,
       geminiWebCooldownSec: prev.geminiWebCooldownSec ?? 120,
-      geminiWebStallTimeoutSec: prev.geminiWebStallTimeoutSec ?? 90,
+      geminiWebStallTimeoutSec: prev.geminiWebStallTimeoutSec ?? 0,
       geminiWebPort: gwPort,
       geminiWebProfileDir: prev.geminiWebProfileDir ?? "",
       geminiWeb2Port: gw2Port,

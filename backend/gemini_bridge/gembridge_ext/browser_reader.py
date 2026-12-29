@@ -263,6 +263,22 @@ async def _build_text_tab_response(
     return {**base, **filtered}
 
 
+async def _attach_tab_state_guards(sess: Any) -> None:
+    if hasattr(sess, "on_event") and hasattr(sess, "fail_pending"):
+        sess.on_event("Inspector.targetCrashed", lambda _p: sess.fail_pending(CdpError("Browser tab crashed (renderer unresponsive).")))
+        sess.on_event("Inspector.detached", lambda p: sess.fail_pending(CdpError(f"Browser tab detached ({p.get('reason') or 'closed'}).")))
+        sess.on_event("Page.javascriptDialogOpening", lambda p: sess.fail_pending(CdpError(f"Browser tab blocked by JS dialog ({p.get('type') or 'dialog'}).")))
+    if not hasattr(sess, "send"):
+        return
+    try:
+        await sess.send("Page.enable", timeout=3.0)
+    except CdpError as exc:
+        if "timed out" in str(exc).lower():
+            raise CdpError("Browser tab unresponsive (blocked by modal dialog or hung renderer).") from exc
+    except Exception:
+        pass
+
+
 async def read_browser_tab_impl(
     tab_id: str,
     *,
@@ -277,7 +293,7 @@ async def read_browser_tab_impl(
     write_bytes_fn: Callable[[Path, bytes, bool], None] | None = None,
     issuer: str | None = None,
     create_download_ticket: Callable[..., str] | None = None,
-    timeout: float = 10.0,
+    timeout: float = 0.0,
 ) -> dict[str, Any]:
     clean_id = str(tab_id or "").strip()
     if not clean_id:
@@ -290,12 +306,17 @@ async def read_browser_tab_impl(
         raise ValueError("question is required when mode='visual'.")
 
     cdp_port = _resolve_cdp_port(port, state_dir)
-    targets = await list_targets(cdp_port, timeout=min(5.0, timeout))
+    op_timeout: float | None = float(timeout) if (timeout and float(timeout) > 0.0) else None
+    list_t = 5.0 if op_timeout is None else min(5.0, op_timeout)
+    conn_t = 8.0 if op_timeout is None else min(8.0, op_timeout)
+    targets = await list_targets(cdp_port, timeout=list_t)
     target = next((t for t in targets if t.get("type") == "page" and str(t.get("id") or "") == clean_id), None)
     if target is None:
         raise LookupError(f"Browser tab not found on port {cdp_port}: {clean_id}")
 
     url = str(target.get("url") or "")
+    if url.lower().startswith("chrome-error://"):
+        raise CdpError(f"Browser tab failed to load ({url}).")
     allowed, reason = check_url_read_allowed(url)
     if not allowed:
         raise PermissionError(f"Reading this page is blocked for privacy/security ({reason}): {url}")
@@ -305,10 +326,11 @@ async def read_browser_tab_impl(
 
     text_payload: tuple[str, str, str] | None = None
     sess = CdpSession(ws_url)
-    await sess.connect(timeout=min(5.0, timeout))
+    await sess.connect(timeout=conn_t)
     try:
+        await _attach_tab_state_guards(sess)
         if clean_mode == "text":
-            data = await sess.eval(_EXTRACT_TEXT_JS, timeout=timeout)
+            data = await sess.eval(_EXTRACT_TEXT_JS, timeout=op_timeout)
             if not isinstance(data, dict):
                 raise CdpError("Failed to extract page text from tab.")
             actual_url = str(data.get("url") or url)
@@ -329,7 +351,7 @@ async def read_browser_tab_impl(
                 raise RuntimeError(f"请先在控制台配置并测通轻量小模型（当前状态: {vlm_reason or 'not_ready'}）。")
 
             async def _verify_live_page() -> tuple[str, str]:
-                meta = await sess.eval("({url: location.href, title: document.title})", timeout=min(3.0, timeout))
+                meta = await sess.eval("({url: location.href, title: document.title})", timeout=op_timeout)
                 if not isinstance(meta, dict):
                     raise CdpError("Failed to verify live browser tab URL for visual inspection.")
                 live_url = str(meta.get("url") or "").strip()
@@ -341,7 +363,7 @@ async def read_browser_tab_impl(
                 return live_url, str(meta.get("title") or "")
 
             before_url, _ = await _verify_live_page()
-            shot = await sess.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85}, timeout=timeout)
+            shot = await sess.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85}, timeout=op_timeout)
             raw_b64 = str((shot or {}).get("data") or "")
             if not raw_b64:
                 raise CdpError("Page.captureScreenshot returned empty image data.")

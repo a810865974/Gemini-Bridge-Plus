@@ -337,12 +337,15 @@ class CdpSession:
             if not fut.done():
                 fut.set_exception(err)
 
+    def fail_pending(self, err: Exception) -> None:
+        self._fail_pending_for_gen(self._gen, err)
+
     async def send(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         *,
-        timeout: float = 15.0,
+        timeout: float | None = 15.0,
     ) -> dict[str, Any]:
         if not self.is_connected:
             raise CdpError("CDP WebSocket is not connected")
@@ -353,16 +356,20 @@ class CdpSession:
         # Serialize BEFORE registering pending future so serialization errors never leak pending entries.
         payload = json.dumps({"id": msg_id, "method": method, "params": params or {}}, ensure_ascii=False)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.05, float(timeout))
+        has_timeout = timeout is not None and float(timeout) > 0.0
+        deadline = (loop.time() + max(0.05, float(timeout))) if has_timeout else None
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[msg_id] = (gen, fut)
         try:
-            rem = max(0.01, deadline - loop.time())
-            await asyncio.wait_for(ws.send(payload), timeout=rem)
-            rem = max(0.01, deadline - loop.time())
-            return await asyncio.wait_for(fut, timeout=rem)
+            if deadline is not None:
+                rem = max(0.01, deadline - loop.time())
+                await asyncio.wait_for(ws.send(payload), timeout=rem)
+                rem = max(0.01, deadline - loop.time())
+                return await asyncio.wait_for(fut, timeout=rem)
+            await ws.send(payload)
+            return await fut
         except asyncio.TimeoutError as exc:
-            raise CdpError(f"CDP {method} timed out after {timeout:.1f}s") from exc
+            raise CdpError(f"CDP {method} timed out after {float(timeout or 0.0):.1f}s") from exc
         except (ConnectionClosed, OSError) as exc:
             raise CdpError(f"CDP {method} send error: {exc}") from exc
         finally:
@@ -375,7 +382,7 @@ class CdpSession:
         expression: str,
         *,
         await_promise: bool = True,
-        timeout: float = 15.0,
+        timeout: float | None = 15.0,
         user_gesture: bool = False,
     ) -> Any:
         res = await self.send(

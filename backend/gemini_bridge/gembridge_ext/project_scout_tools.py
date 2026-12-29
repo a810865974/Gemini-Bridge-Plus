@@ -18,6 +18,11 @@ _SOURCE = set("""
 .txt .json .toml .yaml .yml .xml .ini .cfg .gradle .proto .cmake .fs .ex .exs .r .pl .zig
 """.split())
 _OUTSIDE = "ERROR: path outside project root"
+_MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+_MAX_LINE_DISPLAY_CHARS = 4096
+_MAX_SEARCH_MATCHES = 300
+_MAX_TOOL_OUTPUT_CHARS = 100_000
+_MAX_LIST_FILES = 2000
 
 
 def _schema(name: str, description: str, properties: dict, *required: str) -> dict:
@@ -99,12 +104,29 @@ def _search(root: Path, base: Path, args: dict, blocked_roots) -> Iterator[str]:
     if not query:
         raise ValueError
     matcher = re.compile(query if args.get("regex") is True else re.escape(query), re.IGNORECASE)
+    matches = 0
+    chars = 0
     for path in _files(root, base, args.get("glob", ""), blocked_roots):
         try:
+            if path.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                continue
             with path.open(encoding="utf-8", errors="replace") as source:
+                rel = path.relative_to(root).as_posix()
                 for number, line in enumerate(source, 1):
                     if matcher.search(line):
-                        yield f"{path.relative_to(root).as_posix()}:{number}: {line.rstrip()}"
+                        if matches >= _MAX_SEARCH_MATCHES or chars >= _MAX_TOOL_OUTPUT_CHARS:
+                            yield f"... [truncated: reached limit ({matches} matches, {chars} chars); narrow subdir/glob/query]"
+                            return
+                        text = line.rstrip()
+                        if len(text) > _MAX_LINE_DISPLAY_CHARS:
+                            text = text[:_MAX_LINE_DISPLAY_CHARS] + "..."
+                        entry = f"{rel}:{number}: {text}"
+                        if matches > 0 and chars + len(entry) + 1 > _MAX_TOOL_OUTPUT_CHARS:
+                            yield f"... [truncated: reached limit ({matches} matches, {chars} chars); narrow subdir/glob/query]"
+                            return
+                        yield entry
+                        matches += 1
+                        chars += len(entry) + (1 if matches > 1 else 0)
         except OSError:
             continue
 
@@ -135,18 +157,51 @@ def _read(root: Path, name: str, args: dict, blocked_roots) -> str:
         path = _checked(root, args["path"], blocked_roots=blocked_roots)
         if not _source(path) or not path.is_file():
             return "ERROR: expected source file"
-        all_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        total = len(all_lines)
         start = max(1, int(args.get("start") or 1))
         raw_end = args.get("end")
-        end = total if raw_end is None or int(raw_end) <= 0 else min(total, int(raw_end))
-        lines = [f"L{i}: {all_lines[i - 1]}" for i in range(start, end + 1)] if start <= end else []
-        header = f"{path.relative_to(root).as_posix()} (L{start}-L{end} / {total})"
-        return "\n".join([header, *lines]) if lines else ""
+        req_end = None if raw_end is None or int(raw_end) <= 0 else int(raw_end)
+        lines: list[str] = []
+        chars = 0
+        total = 0
+        last_collected = 0
+        truncated_at: int | None = None
+        with path.open(encoding="utf-8", errors="replace") as source:
+            for number, raw_line in enumerate(source, 1):
+                total = number
+                if number < start:
+                    continue
+                if req_end is not None and number > req_end:
+                    continue
+                if truncated_at is not None:
+                    continue
+                text = raw_line.rstrip("\r\n")
+                if len(text) > _MAX_LINE_DISPLAY_CHARS:
+                    text = text[:_MAX_LINE_DISPLAY_CHARS] + "..."
+                entry = f"L{number}: {text}"
+                if lines and chars + len(entry) + 1 > _MAX_TOOL_OUTPUT_CHARS:
+                    truncated_at = number
+                    continue
+                lines.append(entry)
+                chars += len(entry) + (1 if len(lines) > 1 else 0)
+                last_collected = number
+        if not lines:
+            return ""
+        header = f"{path.relative_to(root).as_posix()} (L{start}-L{last_collected} / {total})"
+        if truncated_at is not None:
+            lines.append(f"... [truncated at {_MAX_TOOL_OUTPUT_CHARS} chars; continue with start={truncated_at}]")
+        return "\n".join([header, *lines])
     base = _checked(root, args.get("subdir", "."), blocked_roots=blocked_roots)
     if name == "list_files":
-        paths = _files(root, base, args.get("pattern", ""), blocked_roots)
-        return "\n".join(p.relative_to(root).as_posix() for p in paths)
+        out: list[str] = []
+        truncated = False
+        for p in _files(root, base, args.get("pattern", ""), blocked_roots):
+            if len(out) >= _MAX_LIST_FILES:
+                truncated = True
+                break
+            out.append(p.relative_to(root).as_posix())
+        if truncated:
+            out.append(f"... [truncated: showing first {_MAX_LIST_FILES} files; narrow subdir/pattern]")
+        return "\n".join(out)
     if name == "grep_code":
         return "\n".join(_search(root, base, args, blocked_roots))
     return "ERROR: unknown tool"

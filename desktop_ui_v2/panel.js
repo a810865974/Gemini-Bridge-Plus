@@ -94,7 +94,7 @@ function afterViewPaint() {
   return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 }
 
-async function dispatchBackground(op, extra = {}, { signal, onSnapshot, timeoutMs = 30000 } = {}) {
+async function dispatchBackground(op, extra = {}, { signal, onSnapshot, timeoutMs = 0 } = {}) {
   const cancelled = { ok: false, cancelled: true };
   if (signal?.aborted) return cancelled;
   let stopped = false;
@@ -104,9 +104,11 @@ async function dispatchBackground(op, extra = {}, { signal, onSnapshot, timeoutM
   const stop = new Promise((resolve) => {
     abort = () => resolve(cancelled);
     signal?.addEventListener("abort", abort, { once: true });
-    timeout = setTimeout(() => resolve(
-      snapshot == null ? { ok: false, timedOut: true } : { ok: true, data: snapshot, timedOut: true }
-    ), timeoutMs);
+    if (timeoutMs > 0) {
+      timeout = setTimeout(() => resolve(
+        snapshot == null ? { ok: false, timedOut: true } : { ok: true, data: snapshot, timedOut: true }
+      ), timeoutMs);
+    }
   });
   const poll = async () => {
     let background = "refresh";

@@ -1393,9 +1393,17 @@
     return (h >>> 0).toString(16).padStart(8, "0");
   }
 
+  const boundedMapCache = new Map();
+
   function loadBoundedMap(storageKey) {
     try {
-      return new Map(JSON.parse(window.localStorage.getItem(storageKey) || "[]"));
+      const rawStr = window.localStorage.getItem(storageKey) || "[]";
+      const cached = boundedMapCache.get(storageKey);
+      if (cached && cached.rawStr === rawStr) return new Map(cached.entries);
+      const parsed = JSON.parse(rawStr);
+      const entries = Array.isArray(parsed) ? parsed : [];
+      boundedMapCache.set(storageKey, { rawStr, entries });
+      return new Map(entries);
     } catch {
       return new Map();
     }
@@ -1403,7 +1411,10 @@
 
   function saveBoundedMap(storageKey, map, max = 200) {
     try {
-      window.localStorage.setItem(storageKey, JSON.stringify([...map].slice(-max)));
+      const entries = [...map].slice(-max);
+      const rawStr = JSON.stringify(entries);
+      window.localStorage.setItem(storageKey, rawStr);
+      boundedMapCache.set(storageKey, { rawStr, entries });
     } catch {
       // Storage may be unavailable in the webview.
     }

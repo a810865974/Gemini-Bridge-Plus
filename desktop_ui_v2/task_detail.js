@@ -427,12 +427,14 @@
     for (const k of Object.keys(animBaseline)) animBaseline[k] = null;
   }
 
+  const diffHashCache = new WeakMap();
   function fileSignature(entry) {
     const diff = entry.diff || "";
+    const cached = entry && typeof entry === "object" ? diffHashCache.get(entry) : null;
+    if (cached && cached.diff === diff) return [entry.path, entry.name, entry.status, diff.length, cached.hash];
     let hash = 2166136261;
-    for (let i = 0; i < diff.length; i++) {
-      hash = Math.imul(hash ^ diff.charCodeAt(i), 16777619);
-    }
+    for (let i = 0; i < diff.length; i++) hash = Math.imul(hash ^ diff.charCodeAt(i), 16777619);
+    if (entry && typeof entry === "object") diffHashCache.set(entry, { diff, hash });
     return [entry.path, entry.name, entry.status, diff.length, hash];
   }
 
@@ -497,13 +499,53 @@
     return [...byPath.values()];
   }
 
+  function createPathIndex() {
+    const exact = new Map(), rel = new Map(), absSuf = new Map();
+    const push = (m, k, v) => { const arr = m.get(k); if (arr) arr.push(v); else m.set(k, [v]); };
+    const eachSuf = (k, fn) => {
+      for (let i = k.indexOf("/"); i !== -1; i = k.indexOf("/", i + 1)) {
+        const s = k.slice(i + 1);
+        if (s && fn(s) === true) return true;
+      }
+      return false;
+    };
+    return {
+      add(raw, v = 1) {
+        const k = normFilePath(raw);
+        if (!k) return;
+        push(exact, k, v);
+        if (isAbsFilePath(k)) eachSuf(k, (s) => { push(absSuf, s, v); });
+        else push(rel, k, v);
+      },
+      has(raw) {
+        const k = normFilePath(raw);
+        if (!k) return false;
+        if (exact.has(k)) return true;
+        return isAbsFilePath(k) ? eachSuf(k, (s) => rel.has(s)) : absSuf.has(k);
+      },
+      findFirst(raw, skip) {
+        const k = normFilePath(raw);
+        if (!k) return -1;
+        let best = -1;
+        const scan = (arr) => {
+          if (!arr) return;
+          for (const i of arr) { if (!skip.has(i)) { if (best === -1 || i < best) best = i; break; } }
+        };
+        scan(exact.get(k));
+        if (isAbsFilePath(k)) eachSuf(k, (s) => { scan(rel.get(s)); });
+        else scan(absSuf.get(k));
+        return best;
+      },
+    };
+  }
+
   function collectPersistedChangedFiles(card) {
-    const paths = [];
+    const paths = [], seen = createPathIndex();
     function append(list) {
       if (!Array.isArray(list)) return;
       for (const item of list) {
         const path = typeof item === "string" ? item.trim() : "";
-        if (path && !paths.some(p => sameFilePath(p, path))) paths.push(path);
+        if (path && !seen.has(path)) { seen.add(path); paths.push(path); }
       }
     }
     append(card?.changedFiles);
@@ -535,17 +577,18 @@
 
   function buildSidebarFiles({ computeCounts = false, liveFiles = null, history = historyPaths() } = {}) {
     const liveList = Array.isArray(liveFiles) ? liveFiles : collectLiveChangedFiles(state.card);
-    const entries = [];
-    const matchedDiffIdx = new Set();
+    const entries = [], matchedDiffIdx = new Set(), diffIndex = createPathIndex(), entryIndex = createPathIndex();
+    state.diffs.forEach((d, i) => diffIndex.add(d.path || d.name, i));
     const diffStats = (d) => (Number.isFinite(d?.added) && Number.isFinite(d?.removed)
       ? { added: Number(d.added) || 0, removed: Number(d.removed) || 0 } : countDiffLines(d?.diff));
     liveList.forEach((liveItem, liveIdx) => {
-      const diffIdx = state.diffs.findIndex((d, i) => !matchedDiffIdx.has(i) && sameFilePath(d.path || d.name, liveItem.path));
+      const diffIdx = diffIndex.findFirst(liveItem.path, matchedDiffIdx);
       const fallbackDiff = diffIdx >= 0 ? state.diffs[diffIdx] : null;
       if (!liveItem.running && fallbackDiff) return;
       if (diffIdx >= 0) matchedDiffIdx.add(diffIdx);
       const hasLiveStats = Number.isFinite(liveItem.added) || Number.isFinite(liveItem.removed);
       const fallbackCounts = computeCounts && !hasLiveStats && fallbackDiff ? diffStats(fallbackDiff) : { added: 0, removed: 0 };
+      entryIndex.add(liveItem.path);
       entries.push({
         kind: "live", key: `livefile:${liveIdx}`, liveItem, path: liveItem.path, name: shortFileName(liveItem.path),
         added: hasLiveStats ? (Number(liveItem.added) || 0) : fallbackCounts.added,
@@ -556,13 +599,16 @@
     state.diffs.forEach((diffEntry, diffIdx) => {
       if (matchedDiffIdx.has(diffIdx)) return;
       const { added, removed } = computeCounts ? diffStats(diffEntry) : { added: 0, removed: 0 };
+      const p = diffEntry.path || diffEntry.name || "";
+      entryIndex.add(p);
       entries.push({
-        kind: "diff", key: `file:${diffIdx}`, diffEntry, path: diffEntry.path || diffEntry.name || "",
+        kind: "diff", key: `file:${diffIdx}`, diffEntry, path: p,
         name: diffEntry.name || shortFileName(diffEntry.path), added, removed, _g: 1, _i: diffIdx,
       });
     });
     history.forEach((path, idx) => {
-      if (entries.some(entry => sameFilePath(entry.path, path))) return;
+      if (entryIndex.has(path)) return;
+      entryIndex.add(path);
       entries.push({ kind: "history", key: `histfile:${idx}`, path, name: shortFileName(path), added: 0, removed: 0, _g: 2, _i: idx });
     });
     entries.sort((a, b) => (a._g - b._g) || (a._g === 0 ? ((b._ed - a._ed) || (b._rev - a._rev) || (b._i - a._i)) : a._g === 1 ? (a._i - b._i) : (b._i - a._i)));

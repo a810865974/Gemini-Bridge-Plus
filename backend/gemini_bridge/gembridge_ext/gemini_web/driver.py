@@ -2313,9 +2313,9 @@ class GeminiWebDriver:
                         return
             else:
                 empty_dead_since = None
-            stall_s = self.config.stall_timeout_s
-            if not (has_text or media):
-                stall_s = max(self.config.no_output_stall_s, stall_s + 60.0)
+            stall_s = float(self.config.stall_timeout_s or 0.0)
+            if stall_s > 0.0 and not (has_text or media):
+                stall_s = max(float(self.config.no_output_stall_s or 0.0), stall_s + 60.0)
             is_hydrogen = "hydrogen" in (result.model_applied or "").lower()
             zero_signal_s = 22.0 if is_hydrogen else 32.0
             is_zero_signal = bool(
@@ -2326,7 +2326,7 @@ class GeminiWebDriver:
             if is_zero_signal:
                 if zero_signal_since is None:
                     zero_signal_since = now
-                elif zero_signal_s < stall_s and now - zero_signal_since >= zero_signal_s:
+                elif (stall_s <= 0.0 or zero_signal_s < stall_s) and now - zero_signal_since >= zero_signal_s:
                     stall_snap = (
                         f"stall_snap:proto={turn.get('protocol') or 'none'}"
                         f",req={int(bool(turn.get('sawRequest')))}"
@@ -2346,38 +2346,7 @@ class GeminiWebDriver:
                     return
             else:
                 zero_signal_since = None
-            thinking_stall_s = 75.0 if is_hydrogen else 95.0
-            is_thinking_stall = bool(
-                turn.get("sawRequest")
-                and not has_text
-                and media == 0
-                and (thoughts_len > 0 or bool(meaningful_hint))
-                and not mcp_card
-                and not mcp_card_clicks
-                and not _TOOL_ACTIVE_HINT_RE.search(meaningful_hint)
-                and last_dom_text_len == 0
-                and (generating or loading_ui or bool(meaningful_hint))
-            )
-            if is_thinking_stall and thinking_stall_s < stall_s and now - changed >= thinking_stall_s:
-                stall_snap = (
-                    f"stall_snap:proto={turn.get('protocol') or 'none'}"
-                    f",req={int(bool(turn.get('sawRequest')))}"
-                    f",act={int(bool(turn.get('sawActivity')))}"
-                    f",chunks={chunk_count},text={text_len},thoughts={thoughts_len}"
-                    f",dom={last_dom_text_len},fresh={int(fresh)},gen={int(generating)},load={int(loading_ui)}"
-                    f",card={int(bool(mcp_card))},vis={result.page_visibility or '-'}"
-                    f",hint={status_hint[:40]!r}"
-                )
-                result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
-                if not result.zero_signal_retried and result.connector_activated is not False:
-                    result.zero_signal_fresh = bool(fresh)
-                    result.status = "zero_signal_stall"
-                    result.error = f"Gemini Web 思考阶段停滞超过 {int(thinking_stall_s)}s"
-                else:
-                    result.status = "stalled"
-                    result.error = f"Gemini Web 思考阶段停滞超过 {int(thinking_stall_s)}s"
-                return
-            if now - changed >= stall_s:
+            if stall_s > 0.0 and now - changed >= stall_s:
                 if text_len > 0 or thoughts_len > 0:
                     try:
                         await _hydrate_full_if_needed(turn, text_len, thoughts_len)

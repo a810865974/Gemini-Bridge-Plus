@@ -139,7 +139,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebAutoApproveMcp": _bool("geminiWebAutoApproveMcp"),
         "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
         "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
-        "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600),
+        "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600, allow_zero=True),
         "geminiWebPort": web_port,
         "geminiWebProfileDir": web_profile_dir,
         "geminiWeb2Port": web2_port,
@@ -160,6 +160,9 @@ def normalize_closed_loop_review_mode(value: Any, default: str = "smart") -> str
     return default if default in ("off", "smart", "all") else "smart"
 
 
+_CFG_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
+
+
 def _read_config(path: Path) -> dict[str, Any]:
     raw = read_json(path, {})
     return raw if isinstance(raw, dict) else {}
@@ -171,8 +174,35 @@ def get_multi_engine_config(
     include_env: bool = True,
 ) -> dict[str, Any]:
     with _CFG_LOCK:
-        raw = _read_config(_config_path(directory))
-        cfg = _sanitize_config(raw)
+        p = _config_path(directory)
+        key = str(p.resolve())
+        sig_ok = True
+        try:
+            st = p.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            sig = None
+        except OSError:
+            sig = None
+            sig_ok = False
+        cached = _CFG_CACHE.get(key) if sig_ok else None
+        if cached is not None and cached[0] == sig:
+            cfg = dict(cached[1])
+        else:
+            parse_ok = True
+            if sig is None and sig_ok:
+                raw: dict[str, Any] = {}
+            else:
+                try:
+                    loaded = json.loads(p.read_text(encoding="utf-8"))
+                    raw = loaded if isinstance(loaded, dict) else {}
+                except (OSError, ValueError):
+                    raw = {}
+                    parse_ok = False
+            sanitized = _sanitize_config(raw)
+            if sig_ok and parse_ok:
+                _CFG_CACHE[key] = (sig, sanitized)
+            cfg = dict(sanitized)
     if include_env:
         cfg["env"] = probe_local_env()
     return cfg
@@ -185,6 +215,12 @@ def save_multi_engine_config(directory: Path | None, patch: dict[str, Any]) -> d
         merged = _sanitize_config(patch, existing=existing)
         p.parent.mkdir(parents=True, exist_ok=True)
         write_json(p, merged)
+        key = str(p.resolve())
+        try:
+            st = p.stat()
+            _CFG_CACHE[key] = ((st.st_mtime_ns, st.st_size), merged)
+        except OSError:
+            _CFG_CACHE.pop(key, None)
         out = dict(merged)
     out["env"] = probe_local_env()
     return out

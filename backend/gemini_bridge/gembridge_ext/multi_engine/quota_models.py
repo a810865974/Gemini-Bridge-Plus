@@ -50,7 +50,7 @@ _QUOTA_AFTER_SLOTS: dict[str, tuple[tuple[str, str], ...]] = {
 
 
 async def _test_copilot_web(state: Any) -> dict[str, Any]:
-    cfg = get_multi_engine_config(state)
+    cfg = get_multi_engine_config(state, include_env=False)
     port = int(cfg.get("geminiWebPort") or DEFAULT_GEMINI_WEB_PORT)
     probe = get_copilot_web_status
     return await probe(port=port)
@@ -238,7 +238,7 @@ class QuotaModelsManager:
                 return False
 
     def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
-        c = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._state)
+        c = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._state, include_env=False)
         q = self._mgr._get_latest_5h_quotas() if self._mgr is not None else self.get_latest_5h_quotas()
         return format_pilot_guard_watermark(
             codex_5h=q.get("codex"), agy_5h=q.get("agy"), web_5h=q.get("gemini_web"),
@@ -353,7 +353,7 @@ class QuotaModelsManager:
         return dict(snap)
 
     async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
-        cfg = get_multi_engine_config(self._state)
+        cfg = get_multi_engine_config(self._state, include_env=False)
         target_eng = str(engine or "").strip().lower()
         if target_eng not in ("codex", "agy", "gemini_web", "gemini_web_2"):
             target_eng = ""
@@ -396,7 +396,7 @@ class QuotaModelsManager:
                 marker = self._touch_inflight_marker("gemini_web_2")
                 try:
                     web2_res = await self._read_gemini_web_quota(cfg, force_reload=False, engine="gemini_web_2")
-                    return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
+                    return await asyncio.to_thread(self._update_quota_cache_atomic, cfg=cfg, fallback_base=base, web2_res=web2_res)
                 finally:
                     self._clear_inflight_marker(marker)
             ts_key = (
@@ -414,7 +414,7 @@ class QuotaModelsManager:
             marker = self._touch_inflight_marker("gemini_web")
             try:
                 web_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web")
-                return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web_res=web_res)
+                return await asyncio.to_thread(self._update_quota_cache_atomic, cfg=cfg, fallback_base=base, web_res=web_res)
             finally:
                 self._clear_inflight_marker(marker)
 
@@ -424,7 +424,7 @@ class QuotaModelsManager:
             marker = self._touch_inflight_marker("gemini_web_2")
             try:
                 web2_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2")
-                return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
+                return await asyncio.to_thread(self._update_quota_cache_atomic, cfg=cfg, fallback_base=base, web2_res=web2_res)
             finally:
                 self._clear_inflight_marker(marker)
 
@@ -461,7 +461,8 @@ class QuotaModelsManager:
                 web_res = results.get("web")
                 web2_res = results.get("web2")
 
-            return self._update_quota_cache_atomic(
+            return await asyncio.to_thread(
+                self._update_quota_cache_atomic,
                 cfg=cfg, fallback_base=base, codex_res=codex_res, agy_res=agy_res, web_res=web_res, web2_res=web2_res,
             )
         finally:
@@ -485,7 +486,7 @@ class QuotaModelsManager:
     async def capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
         """Best-effort post-run remaining quota snapshot for the active engine only (never blocks or fails a job)."""
         out: dict[str, Any] = {}
-        cfg = get_multi_engine_config(self._state)
+        cfg = get_multi_engine_config(self._state, include_env=False)
         parsed: dict[str, Any] | None = None
         need_marker = (
             (engine == "gemini_web" and cfg.get("geminiWebEnabled", True))
@@ -521,7 +522,8 @@ class QuotaModelsManager:
 
             if parsed is not None and engine in VALID_ENGINES:
                 fallback = dict(self._quota_cache[1]) if self._quota_cache is not None else None
-                self._update_quota_cache_atomic(
+                await asyncio.to_thread(
+                    self._update_quota_cache_atomic,
                     cfg=cfg,
                     fallback_base=fallback,
                     codex_res=parsed if engine == "codex" else None,
@@ -735,7 +737,7 @@ class QuotaModelsManager:
     def _persist_test_quota(self, engine: str, res: dict[str, Any]) -> None:
         if engine not in ("codex", "agy") or not isinstance(res, dict) or not res.get("ok"):
             return
-        cfg = get_multi_engine_config(self._state)
+        cfg = get_multi_engine_config(self._state, include_env=False)
         base = self.load_quota_disk_cache() or (
             dict(self._quota_cache[1]) if self._quota_cache is not None else None
         )
@@ -782,7 +784,7 @@ class QuotaModelsManager:
             return _engine_test_result(False, "agy", bin_path, f"AGY 已安装但连通测试失败：{res.get('error') or '请确认已在终端登录 agy 账号'}", ms)
 
         if eng in ("gemini_web", "gemini_web_2"):
-            cfg = get_multi_engine_config(self._state)
+            cfg = get_multi_engine_config(self._state, include_env=False)
             port = cfg["geminiWeb2Port"] if eng == "gemini_web_2" else cfg["geminiWebPort"]
             return await web_status(
                 port=port,

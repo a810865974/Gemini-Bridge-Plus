@@ -9,9 +9,21 @@
     collapsedChatKeys: new Set(),
     expandedChatKeys: new Set(),
     selectedKey: "",
+    renderedMainKey: null,
     projectFilter: "",
     search: "",
     diffCache: new Map(),
+    diffInflight: new Map(),
+    archiveGen: 0,
+  };
+  const DIFF_CACHE_LIMIT = 60;
+  let searchTimer = null;
+  let isComposing = false;
+  const clearSearchTimer = () => {
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
   };
 
   const { api, dispatch, esc, toast: rawToast, fmtTime, fmtFullTime, applyTheme, syncSavedTheme } = window.GBUiCommon;
@@ -147,7 +159,7 @@
     state.projectFilter = sel.value;
   }
 
-  function renderSidebar() {
+  function renderSidebar(forceMain = false) {
     const list = filteredItems();
     const pill = document.getElementById("av-count-pill");
     if (pill) pill.textContent = String(list.length);
@@ -156,7 +168,10 @@
     if (!side) return;
     if (!list.length) {
       side.innerHTML = `<div class="td-side-empty">${state.lang === "en" ? "No archived records" : "暂无已归档记录"}</div>`;
-      renderMain(null);
+      if (forceMain || state.renderedMainKey !== "") {
+        state.renderedMainKey = "";
+        renderMain(null);
+      }
       return;
     }
 
@@ -225,17 +240,44 @@
       .join("");
 
     const selected = list.find((x) => x.key === state.selectedKey) || null;
-    renderMain(selected);
+    const nextKey = selected ? selected.key : "";
+    if (forceMain || nextKey !== state.renderedMainKey) {
+      state.renderedMainKey = nextKey;
+      renderMain(selected);
+    }
+  }
+
+  function touchDiffCache(cacheKey, diffs) {
+    state.diffCache.delete(cacheKey);
+    state.diffCache.set(cacheKey, diffs);
+    while (state.diffCache.size > DIFF_CACHE_LIMIT) {
+      const oldest = state.diffCache.keys().next().value;
+      state.diffCache.delete(oldest);
+    }
   }
 
   async function loadDiffsFor(item) {
     if (!item || !item.checkpointIds || !item.checkpointIds.length) return [];
     const cacheKey = item.checkpointIds.join(",");
-    if (state.diffCache.has(cacheKey)) return state.diffCache.get(cacheKey);
-    const res = await dispatch("timeline.diff", { checkpointIds: item.checkpointIds });
-    const diffs = (res.ok && res.data && res.data.diffs) ? res.data.diffs : [];
-    state.diffCache.set(cacheKey, diffs);
-    return diffs;
+    if (state.diffCache.has(cacheKey)) {
+      const hit = state.diffCache.get(cacheKey);
+      touchDiffCache(cacheKey, hit);
+      return hit;
+    }
+    const pending = state.diffInflight.get(cacheKey);
+    if (pending) return pending;
+    const gen = state.archiveGen;
+    const req = (async () => {
+      const res = await dispatch("timeline.diff", { checkpointIds: item.checkpointIds });
+      const diffs = (res && res.ok && res.data && Array.isArray(res.data.diffs)) ? res.data.diffs : [];
+      if (res && res.ok && gen === state.archiveGen) touchDiffCache(cacheKey, diffs);
+      return diffs;
+    })();
+    state.diffInflight.set(cacheKey, req);
+    req.finally(() => {
+      if (state.diffInflight.get(cacheKey) === req) state.diffInflight.delete(cacheKey);
+    });
+    return req;
   }
 
   async function renderMain(item) {
@@ -385,28 +427,58 @@
   }
 
   async function loadArchive() {
+    clearSearchTimer();
     const res = await dispatch("hud.archive.list", { lang: state.lang });
     if (!res.ok || !res.data) {
       toast(res.error?.message || "加载归档失败", true);
       return;
     }
+    state.archiveGen += 1;
     state.archivedChats = new Set(res.data.archivedChats || []);
     state.archivedCards = new Set(res.data.archivedCards || []);
     state.items = mergeArchivedItems(res.data.ops || [], res.data.timeline || []);
     state.diffCache.clear();
+    state.diffInflight.clear();
+    state.renderedMainKey = null;
     populateProjectFilter();
-    renderSidebar();
+    renderSidebar(true);
   }
 
   function bindEvents() {
+    const searchEl = document.getElementById("av-search");
+    const applySearch = (val) => {
+      clearSearchTimer();
+      const next = String(val || "").trim();
+      if (next === state.search) return;
+      state.search = next;
+      renderSidebar();
+    };
     document.getElementById("btn-av-refresh").addEventListener("click", () => loadArchive());
     document.getElementById("av-proj-filter").addEventListener("change", (e) => {
+      clearSearchTimer();
+      if (searchEl) state.search = searchEl.value.trim();
       state.projectFilter = e.target.value;
       renderSidebar();
     });
-    document.getElementById("av-search").addEventListener("input", (e) => {
-      state.search = e.target.value.trim();
-      renderSidebar();
+    searchEl.addEventListener("compositionstart", () => {
+      isComposing = true;
+      clearSearchTimer();
+    });
+    searchEl.addEventListener("compositionend", (e) => {
+      isComposing = false;
+      const val = e.target.value;
+      if (!val.trim()) applySearch(val);
+      else searchTimer = setTimeout(() => applySearch(searchEl.value), 150);
+    });
+    searchEl.addEventListener("input", (e) => {
+      if (isComposing || e.isComposing) return;
+      const val = e.target.value;
+      if (!val.trim()) {
+        applySearch(val);
+        return;
+      }
+      clearSearchTimer();
+      searchTimer = setTimeout(() => applySearch(searchEl.value), 150);
     });
     document.getElementById("av-sidebar").addEventListener("click", async (e) => {
       const unarchBtn = e.target.closest("[data-unarchive-chat]");

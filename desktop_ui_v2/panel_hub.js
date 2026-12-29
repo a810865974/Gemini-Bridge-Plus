@@ -166,7 +166,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       if (!state.hub) renderHub();
       const res = await dispatchBackground("hub.status", { force }, {
         signal: controller.signal,
-        timeoutMs: 12000,
+        timeoutMs: 0,
         onSnapshot(snapshot, version) {
           if (state.view !== "plugins" || (state.hub && version != null && version === _hubVersion)) return;
           _hubVersion = version;

@@ -141,7 +141,7 @@
   function normalizeAiTimeoutSeconds(seconds) {
     const n = Number(seconds);
     if (!Number.isFinite(n) || n <= 0) return 0;
-    return Math.round(Math.max(3, Math.min(300, n)));
+    return Math.round(Math.max(3, n));
   }
 
   window.gbLabels = Object.freeze({

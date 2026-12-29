@@ -261,6 +261,19 @@ def _apply_chat_observation(
             seq_advanced or unqualified_seq_advanced or (turn.seq is None and seq is not None)
         )
         if not has_new_sub_evidence:
+            old_prompt = str(old.get("turnPrompt") or "")
+            same_turn_live = bool(
+                same_tab
+                and seq is not None
+                and turn.seq is not None
+                and seq == turn.seq
+                and old.get("identityStatus") == "confirmed"
+                and turn.tid not in turn.settled_rids
+                and turn.has_live_activity
+                and not (raw_prompt and old_prompt and raw_prompt != old_prompt)
+            )
+            if same_turn_live:
+                return turn.tid, "confirmed", (old_prompt or raw_prompt), turn.seq, turn.tab, pre_events, False, False, False
             obs_status = "unknown"
 
     if obs_status == "unknown":

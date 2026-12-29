@@ -62,8 +62,8 @@ class ChromePoolConfig:
     foreground: bool = False
     window_mode: str = "minimized"
     startup_url: str = APP_URL
-    stall_timeout_s: float = 90.0
-    no_output_stall_s: float = 150.0
+    stall_timeout_s: float = 0.0
+    no_output_stall_s: float = 0.0
     auto_approve_mcp: bool = True
 
 

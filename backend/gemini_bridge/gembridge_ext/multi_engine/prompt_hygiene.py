@@ -1,4 +1,5 @@
 from __future__ import annotations
+import threading
 from .usage import _normalize_token_usage  # noqa: F401
 from .common import *  # noqa
 from .common import (_ANSI_RE,_EFFORT_SCALE,_FINDING_LINE_RE,_fresh_system_path,_utf8_env)
@@ -558,8 +559,24 @@ def _extract_repo_map_query_tokens(query_text: str) -> list[str]:
     return seen
 
 
+_GIT_DIRTY_CACHE_LOCK = threading.Lock()
+_GIT_DIRTY_CACHE: dict[str, tuple[float, frozenset[str]]] = {}
+_GIT_DIRTY_CACHE_TTL_SEC = 2.5
+_GIT_DIRTY_CACHE_MAX = 32
+
+
 def _git_dirty_rel_paths(root: Path) -> set[str]:
-    """Best-effort fast lookup of modified/untracked relative POSIX paths (<= 150ms)."""
+    """Best-effort fast lookup of modified/untracked relative POSIX paths (<= 500ms, 2.5s TTL cache)."""
+    cache_key = str(root)
+    now = time.monotonic()
+    stale_paths: frozenset[str] | None = None
+    with _GIT_DIRTY_CACHE_LOCK:
+        cached = _GIT_DIRTY_CACHE.get(cache_key)
+        if cached is not None:
+            ts, paths = cached
+            if now - ts <= _GIT_DIRTY_CACHE_TTL_SEC:
+                return set(paths)
+            stale_paths = paths
     try:
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
@@ -571,7 +588,7 @@ def _git_dirty_rel_paths(root: Path) -> set[str]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=0.15,
+            timeout=0.5,
             **kwargs,
         )
         if proc.returncode != 0:
@@ -583,10 +600,20 @@ def _git_dirty_rel_paths(root: Path) -> set[str]:
             path_part = raw[3:].strip()
             if " -> " in path_part:
                 path_part = path_part.split(" -> ", 1)[1].strip()
-            path_part = path_part.strip('"').replace("\\", "/").lstrip("./")
+            path_part = path_part.strip('"').replace("\\", "/")
+            while path_part.startswith("./"):
+                path_part = path_part[2:]
             if path_part:
                 dirty.add(path_part.lower())
+        frozen = frozenset(dirty)
+        with _GIT_DIRTY_CACHE_LOCK:
+            if len(_GIT_DIRTY_CACHE) >= _GIT_DIRTY_CACHE_MAX and cache_key not in _GIT_DIRTY_CACHE:
+                oldest_key = min(_GIT_DIRTY_CACHE, key=lambda k: _GIT_DIRTY_CACHE[k][0])
+                _GIT_DIRTY_CACHE.pop(oldest_key, None)
+            _GIT_DIRTY_CACHE[cache_key] = (time.monotonic(), frozen)
         return dirty
+    except subprocess.TimeoutExpired:
+        return set(stale_paths) if stale_paths is not None else set()
     except Exception:
         return set()
 
@@ -614,14 +641,16 @@ def _build_repo_symbol_map(
     except OSError:
         return ""
 
-    deadline = time.monotonic() + max(0.05, float(budget_sec))
     dir_counts: dict[str, int] = {}
     code_files: list[tuple[int, str, Path]] = []
 
     focus_exact: set[str] = set()
     focus_dirs: set[str] = set()
     for raw_f in (focus_files or []):
-        norm = str(raw_f or "").strip().replace("\\", "/").lstrip("./").lower()
+        norm = str(raw_f or "").strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/").lower()
         if not norm:
             continue
         focus_exact.add(norm)
@@ -629,6 +658,7 @@ def _build_repo_symbol_map(
             focus_dirs.add(norm.rsplit("/", 1)[0])
     query_tokens = _extract_repo_map_query_tokens(query_text)
     dirty_paths = _git_dirty_rel_paths(root) if (focus_exact or query_tokens) else set()
+    deadline = time.monotonic() + max(0.05, float(budget_sec))
 
     try:
         for cur_dir, dirs, files in os.walk(root, topdown=True):

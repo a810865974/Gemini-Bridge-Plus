@@ -539,7 +539,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         expected_head: str | None = None,
         push: bool = False,
         allow_existing_staged: bool = False,
-        timeout_seconds: Annotated[float, Field(ge=1.0, le=180.0)] = 60.0,
+        timeout_seconds: Annotated[float, Field(ge=0.0)] = 0.0,
         max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
     ) -> dict[str, Any]:
         """Stage explicit paths, commit, and optionally push in one call. Non-atomic on push: local commit + push failure returns status='partial' with commitId and resumeFrom='push'."""
@@ -548,8 +548,15 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
         protected = tuple(dict.fromkeys([*(getattr(ctx.projects, "protected", ()) or ()), state]))
         clean_paths = _normalize_ship_paths(paths, repo_dir, protected)
+        total_bytes = 0
         for rel in clean_paths:
-            ctx.projects.path(repo_dir, rel)
+            p = ctx.projects.path(repo_dir, rel)
+            try:
+                if p.is_file():
+                    total_bytes += p.stat().st_size
+            except OSError:
+                pass
+        eff_timeout = float(timeout_seconds) if timeout_seconds > 0.0 else max(30.0, total_bytes / (100.0 * 1024.0))
         git_bin = require_git()
         return await asyncio.to_thread(
             git_ship_sync,
@@ -563,7 +570,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             expected_head=expected_head,
             push=push,
             allow_existing_staged=allow_existing_staged,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=eff_timeout,
             max_output_chars=max_output_chars,
         )
 
@@ -1171,7 +1178,15 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
         preview_version: str | None = None,
         preview_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Get status/L0 digest of job_id or job_ids (<=8 same-project, shared wait_sec<=40s, wait_mode="all"|"any"; prefer server-side wait over polling; include_log_tail=true for log tail; pass preview_version="" first, then reuse returned value to skip unchanged previews). Omit both to list recent jobs."""
+        """Get status/L0 digest of job_id or job_ids (<=8 same-project, shared wait_sec<=40s, wait_mode="all"|"any"; prefer server-side wait over polling; include_log_tail=true for log tail; pass preview_version="" first, then reuse returned value to skip unchanged previews). Omit both to list recent jobs. Judge engine health from progress/lastEventAgeSec/liveText/browserState: if a running job looks stuck or abnormal, stop waiting and report to the user for inspection—never preemptively call agent_job_cancel or dispatch a duplicate job."""
+        def _with_health_note(proj: dict[str, Any]) -> dict[str, Any]:
+            if str(proj.get("status") or "").lower() == "running":
+                age = proj.get("lastEventAgeSec")
+                if isinstance(age, (int, float)) and age >= 120.0:
+                    notes = list(proj.get("notes") or [])
+                    notes.append(f"[健康度提醒] 该任务已连续 {int(age)}s 无新事件，请结合 progress/liveText 判断是否疑似卡滞；若怀疑异常请停止轮询并向用户汇报现场（切勿擅自 cancel 或补派重跑）。")
+                    proj["notes"] = notes
+            return proj
         if job_ids is not None:
             clean_ids: list[str] = []
             seen_ids: set[str] = set()
@@ -1212,7 +1227,7 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
                     continue
                 item_pv = pv_map.get(str(item.get("jobId") or ""))
                 delta_item = item if (include_log_tail or item.get("status") != "running") else preview_delta(item, item_pv)
-                projected_jobs.append(_project_agent_job_for_model(delta_item))
+                projected_jobs.append(_with_health_note(_project_agent_job_for_model(delta_item)))
             all_done = all(
                 (j.get("ok") is False and "status" not in j)
                 or str(j.get("status") or "").lower() in _TERMINAL_JOB_STATUSES
@@ -1244,7 +1259,7 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
             projected = item if include_log_tail else preview_delta(item, preview_version)
             return {
                 "ok": True,
-                "job": _project_agent_job_for_model(projected),
+                "job": _with_health_note(_project_agent_job_for_model(projected)),
                 "pilotGuard": me_mgr.get_pilot_guard_watermark(),
             }
         project_id, _, _ = ctx.projects.select(project, None)
@@ -1257,7 +1272,7 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def agent_job_cancel(job_id: str, project: str | None = None) -> dict[str, Any]:
-        """Cancel/interrupt a running local Codex or AGY collaboration job."""
+        """Cancel/interrupt a running collaboration job (Codex/AGY/Gemini Web/Copilot Web) ONLY when the user explicitly requests cancellation or a tool confirms an unrecoverable dead state; never preemptively cancel a running job on suspected stall—pause waiting and ask the user to inspect first."""
         scoped_pid = None
         if project is not None:
             scoped_pid, _, _ = ctx.projects.select(project, None)

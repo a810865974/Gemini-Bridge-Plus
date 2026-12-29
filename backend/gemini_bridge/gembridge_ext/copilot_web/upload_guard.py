@@ -12,9 +12,15 @@ from ..gemini_web.cdp_helpers import _sleep_or_cancel
 
 logger = logging.getLogger(__name__)
 
-UPLOAD_IDLE_TIMEOUT_S = 12.0
-UPLOAD_MAX_WAIT_S = 120.0
+UPLOAD_IDLE_TIMEOUT_S = 0.0
+UPLOAD_MAX_WAIT_S = 30.0
+UPLOAD_MIN_BYTES_PER_SEC = 100 * 1024
 SEND_READY_WAIT_S = 10.0
+UPLOAD_FAILED_BUSY_GRACE_S = 3.0
+
+
+def compute_transfer_timeout_s(total_bytes: int = 0) -> float:
+    return max(UPLOAD_MAX_WAIT_S, float(max(0, int(total_bytes))) / float(UPLOAD_MIN_BYTES_PER_SEC))
 
 _UPLOAD_HOST_HINTS = (
     "sharepoint.com",
@@ -159,20 +165,23 @@ async def wait_for_upload_ready(
     monitor: CopilotUploadMonitor,
     *,
     idle_timeout_s: float = UPLOAD_IDLE_TIMEOUT_S,
-    max_wait_s: float = UPLOAD_MAX_WAIT_S,
+    max_wait_s: float | None = None,
+    total_bytes: int = 0,
     cancel_event: asyncio.Event | None = None,
     deadline: float | None = None,
     on_progress: Callable[[str], None] | None = None,
     sleep_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Wait for file upload using DOM status + CDP in-flight uploads; idle_timeout_s only ticks when not uploading."""
+    """Wait for file upload using DOM status + CDP in-flight uploads; timeout scales as max(30s, bytes/100KB)."""
     sleeper = sleep_fn or _sleep_or_cancel
     start = time.monotonic()
     last_activity = start
     last_progress_sig = ""
     last_chunks = monitor.completed_chunks
     last_report_ts = 0.0
-    hard_deadline = start + max(idle_timeout_s, float(max_wait_s))
+    failed_busy_since: float | None = None
+    eff_max_wait = float(max_wait_s) if (max_wait_s is not None and max_wait_s > 0.0) else compute_transfer_timeout_s(total_bytes)
+    hard_deadline = start + max(float(idle_timeout_s or 0.0), eff_max_wait)
     if deadline is not None:
         hard_deadline = min(hard_deadline, deadline)
 
@@ -214,11 +223,33 @@ async def wait_for_upload_ready(
                     return {"ok": False, "reason": "cancelled"}
             return {"ok": True, "reason": "ready"}
 
-        is_uploading = dom_busy or in_flight_n > 0 or prog_sig != last_progress_sig or chunks_now > last_chunks
+        prog_changed = prog_sig != last_progress_sig or chunks_now > last_chunks
         if prog_sig != last_progress_sig:
             last_progress_sig = prog_sig
         if chunks_now > last_chunks:
             last_chunks = chunks_now
+
+        if monitor.failed_count > 0 and in_flight_n == 0 and not all_present and not prog_changed:
+            if not dom_busy:
+                return {
+                    "ok": False,
+                    "reason": "upload_network_failed",
+                    "allPresent": all_present,
+                    "failedNet": monitor.failed_count,
+                }
+            if failed_busy_since is None:
+                failed_busy_since = now
+            elif (now - failed_busy_since) >= UPLOAD_FAILED_BUSY_GRACE_S:
+                return {
+                    "ok": False,
+                    "reason": "upload_network_failed",
+                    "allPresent": all_present,
+                    "failedNet": monitor.failed_count,
+                }
+        else:
+            failed_busy_since = None
+
+        is_uploading = dom_busy or in_flight_n > 0 or prog_changed
         if is_uploading:
             last_activity = now
             if on_progress and (now - last_report_ts) >= 3.0:
@@ -230,7 +261,7 @@ async def wait_for_upload_ready(
                     on_progress(f"Copilot 正在上传附件（{detail}）...")
                 except Exception:
                     pass
-        elif (now - last_activity) >= idle_timeout_s:
+        elif idle_timeout_s > 0.0 and (now - last_activity) >= idle_timeout_s:
             logger.info(
                 "copilot_upload_idle_timeout idle_s=%.1f all_present=%s in_flight=%s failed=%s",
                 now - last_activity, all_present, in_flight_n, monitor.failed_count,

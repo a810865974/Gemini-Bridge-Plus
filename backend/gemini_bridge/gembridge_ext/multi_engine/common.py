@@ -137,7 +137,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebAutoApproveMcp": True,
     "geminiWebMinSendIntervalSec": 4,
     "geminiWebCooldownSec": 120,
-    "geminiWebStallTimeoutSec": 90,
+    "geminiWebStallTimeoutSec": 0,
     "geminiWebPort": DEFAULT_GEMINI_WEB_PORT,
     "geminiWebProfileDir": "",
     "geminiWeb2Enabled": False,

@@ -174,7 +174,7 @@ async def run_verify_cmd(
     cmd: str,
     *,
     cancel_event: asyncio.Event | None = None,
-    timeout_sec: float = 180.0,
+    timeout_sec: float = 0.0,
 ) -> tuple[int, str]:
     if cancel_event is not None and cancel_event.is_set():
         return 130, "verify_cmd cancelled before start"
@@ -232,7 +232,8 @@ async def run_verify_cmd(
             cancel_task = asyncio.create_task(cancel_event.wait())
             wait_tasks.append(cancel_task)
         try:
-            done, _ = await asyncio.wait(wait_tasks, timeout=timeout_sec, return_when=asyncio.FIRST_COMPLETED)
+            wait_timeout = float(timeout_sec) if (timeout_sec and timeout_sec > 0.0) else None
+            done, _ = await asyncio.wait(wait_tasks, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
             if wait_proc_task in done:
                 drain_timed_out = False
                 try:

@@ -16,7 +16,7 @@ import httpx
 
 from . import ai_reviewer
 
-DEFAULT_IDLE_TIMEOUT_SEC = 60.0
+DEFAULT_IDLE_TIMEOUT_SEC = 0.0
 DEFAULT_MAX_CONTEXT_TOKENS = 900_000
 
 
@@ -31,15 +31,21 @@ def _stream(client: httpx.Client, cfg: dict, body: dict, deadline: float | None,
     reasoning, content, calls = [], [], {}
     finish = ""
     prompt_tokens = 0
-    rem = idle_timeout_sec if deadline is None else max(0.01, deadline - time.monotonic())
-    timeout = httpx.Timeout(connect=min(10.0, rem), read=min(idle_timeout_sec, rem),
-                            write=min(idle_timeout_sec, rem), pool=min(idle_timeout_sec, rem))
+    has_idle = idle_timeout_sec is not None and float(idle_timeout_sec) > 0.0
+    rem = None if deadline is None else max(0.01, deadline - time.monotonic())
+    if has_idle:
+        eff_read = float(idle_timeout_sec) if rem is None else min(float(idle_timeout_sec), rem)
+        eff_conn = min(10.0, eff_read)
+    else:
+        eff_read = rem
+        eff_conn = 10.0 if rem is None else min(10.0, rem)
+    timeout = httpx.Timeout(connect=eff_conn, read=eff_read, write=eff_read, pool=eff_read)
     with client.stream("POST", url, headers=headers, json=body, timeout=timeout) as response:
         response.raise_for_status()
         last_rx = time.monotonic()
         for line in response.iter_lines():
             now = time.monotonic()
-            if now - last_rx >= idle_timeout_sec or (deadline is not None and now >= deadline):
+            if (has_idle and now - last_rx >= float(idle_timeout_sec)) or (deadline is not None and now >= deadline):
                 raise TimeoutError
             if not line.startswith("data:"):
                 continue
@@ -105,9 +111,11 @@ def run_tool_loop(
     messages: list[dict] = [
         dict(role="system", content=system_prompt), dict(role="user", content=user_prompt),
     ]
+    messages_chars = sum(len(json.dumps(m, ensure_ascii=False)) + 2 for m in messages)
     trace, evidence, previews = [], [], []
     count = 0
     prompt_tokens = 0
+    next_prompt_tokens = 0
     answer = finish = error = ""
     forced = False
     round_limit = int(max_rounds) if (max_rounds and int(max_rounds) > 0) else None
@@ -125,7 +133,7 @@ def run_tool_loop(
                 forced = (
                     (round_limit is not None and number == round_limit)
                     or (call_limit is not None and count >= call_limit)
-                    or (context_limit is not None and prompt_tokens >= context_limit)
+                    or (context_limit is not None and next_prompt_tokens >= context_limit)
                     or low_time
                 )
                 body: dict[str, Any] = dict(
@@ -175,7 +183,9 @@ def run_tool_loop(
                 if round_prompt_tokens > 0:
                     prompt_tokens = round_prompt_tokens
                 else:
-                    prompt_tokens = len(json.dumps(body["messages"], ensure_ascii=False)) // 3
+                    forced_extra = (len(json.dumps(body["messages"][-1], ensure_ascii=False)) + 2) if forced else 0
+                    prompt_tokens = (messages_chars + forced_extra) // 3
+                next_prompt_tokens = prompt_tokens
                 if forced:
                     calls = []
                 elif call_limit is not None:
@@ -194,6 +204,7 @@ def run_tool_loop(
                 if reasoning:
                     message["reasoning_content"] = reasoning
                 messages.append(message)
+                added_chars = len(json.dumps(message, ensure_ascii=False)) + 2
                 answer = ""
                 for call in calls:
                     if deadline is not None and time.monotonic() >= deadline:
@@ -202,10 +213,11 @@ def run_tool_loop(
                     count += 1
                     if result and not result.startswith(("ERROR:", "EMPTY_", "NO_MATCH")):
                         evidence.append(result[:320])
-                    messages.append(dict(role="tool", tool_call_id=call["id"], content=result))
-                if round_prompt_tokens <= 0:
-                    # Include new tool results before deciding whether the next round must wrap up.
-                    prompt_tokens = len(json.dumps(messages, ensure_ascii=False)) // 3
+                    tool_msg = dict(role="tool", tool_call_id=call["id"], content=result)
+                    messages.append(tool_msg)
+                    added_chars += len(json.dumps(tool_msg, ensure_ascii=False)) + 2
+                messages_chars += added_chars
+                next_prompt_tokens = prompt_tokens + (added_chars // 3)
     except (TimeoutError, httpx.TimeoutException):
         error = finish = "timeout"
     except Exception as exc:

@@ -260,6 +260,7 @@ def _match_engine_usage(
             for eng in {None, engine}:
                 candidates.setdefault((ro, proj, eng), []).append(rec)
     claimed_ids = {jid for step in steps if _is_engine_root(step) for jid in _extract_step_job_ids(step)}
+    merged_pools: dict[tuple[bool, str, str | None], list[dict[str, Any]]] = {}
 
     def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
         action = step["action"]
@@ -292,10 +293,18 @@ def _match_engine_usage(
         )
 
         best: tuple[float, dict[str, Any]] | None = None
-        pool = candidates.get((want_ro, proj or None, want_eng or None), ())
-        if proj and (want_ro, "", want_eng or None) in candidates:
-            pool = sorted((*pool, *candidates.get((want_ro, "", want_eng or None), ())),
-                          key=lambda r: order[str(r["jobId"])])
+        eng_key = want_eng or None
+        pool = candidates.get((want_ro, proj or None, eng_key), ())
+        if proj and (want_ro, "", eng_key) in candidates:
+            mkey = (want_ro, proj, eng_key)
+            merged_pool = merged_pools.get(mkey)
+            if merged_pool is None:
+                merged_pool = sorted(
+                    (*pool, *candidates.get((want_ro, "", eng_key), ())),
+                    key=lambda r: order[str(r["jobId"])],
+                )
+                merged_pools[mkey] = merged_pool
+            pool = merged_pool
         possible = 0
         for rec in pool:
             jid = str(rec["jobId"])
@@ -1302,28 +1311,37 @@ def _is_abs_file_key(k: str) -> bool:
     return k.startswith("/") or (len(k) >= 3 and k[0].isalpha() and k[1] == ":" and k[2] == "/")
 
 
-def _same_file_key(a: str, b: str) -> bool:
-    if a == b:
-        return True
-    abs_a, abs_b = _is_abs_file_key(a), _is_abs_file_key(b)
-    if abs_a == abs_b:
-        return False
-    return a.endswith("/" + b) if abs_a else b.endswith("/" + a)
-
-
 def _collect_group_files(g: dict[str, Any]) -> list[str]:
     seen_files: list[str] = []
-    seen_keys: list[str] = []
+    exact_set: set[str] = set()
+    rel_set: set[str] = set()
+    abs_suffix_set: set[str] = set()
 
     def _add(raw: Any) -> None:
         p = str(raw or "").strip()
         if not p:
             return
         k = _norm_file_key(p)
-        if not k or any(_same_file_key(k, ek) for ek in seen_keys):
+        if not k or k in exact_set:
             return
+        if _is_abs_file_key(k):
+            suffixes: list[str] = []
+            pos = k.find("/")
+            while pos != -1:
+                suf = k[pos + 1 :]
+                if suf:
+                    if suf in rel_set:
+                        return
+                    suffixes.append(suf)
+                pos = k.find("/", pos + 1)
+            exact_set.add(k)
+            abs_suffix_set.update(suffixes)
+        else:
+            if k in abs_suffix_set:
+                return
+            exact_set.add(k)
+            rel_set.add(k)
         seen_files.append(p)
-        seen_keys.append(k)
 
     for cp in g.get("checkpoints") or []:
         for f in cp.get("files") or []:
@@ -1358,28 +1376,34 @@ def _finalize_ops_groups(
     # Attach matching checkpoints (non-undo) to ops groups by project + time window.
     # Account for older activity rows that only recorded completion time.
     cp_list = [cp for cp in (checkpoints or []) if isinstance(cp, dict) and str(cp.get("action") or "") != "pre-restore"]
+    now_ts = time.time()
+    exact_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    group_bounds: list[tuple[dict[str, Any], float, float]] = []
+    for g in reversed(groups):
+        if g.get("chatId") and g.get("turnId"):
+            exact_index.setdefault((g["chatId"], g["turnId"]), []).append(g)
+        has_long_write = any(s.get("action") == "agent_delegate" for s in g["steps"])
+        start_bound = g["_oldestTs"] - (60.0 if has_long_write else 5.0)
+        eng_start = g.get("_earliestEngineStartTs")
+        if isinstance(eng_start, (int, float)) and eng_start > 0.0:
+            start_bound = min(start_bound, float(eng_start) - 10.0)
+        end_bound = (now_ts + 60.0) if g["isActive"] else (g["_newestTs"] + 15.0)
+        group_bounds.append((g, start_bound, end_bound))
     for cp in cp_list:
         cp_ts = _parse_iso_ts(cp.get("createdAt"))
         cp_proj = str(cp.get("project") or "")
         if cp.get("chatId") and cp.get("turnId"):
-            exact = next((g for g in reversed(groups)
-                          if g.get("chatId") == cp["chatId"] and g.get("turnId") == cp["turnId"]
-                          and (not cp_proj or not g["projectId"] or cp_proj == g["projectId"])), None)
+            exact = next((g for g in exact_index.get((cp["chatId"], cp["turnId"]), ())
+                          if not cp_proj or not g["projectId"] or cp_proj == g["projectId"]), None)
             if exact is not None:
                 exact["checkpoints"].append(cp)
                 continue
-        for g in reversed(groups):
+        for g, start_bound, end_bound in group_bounds:
             if (cp.get("chatId") and g.get("chatId") and cp["chatId"] != g["chatId"]
                     or cp.get("turnId") and g.get("turnId") and cp["turnId"] != g["turnId"]):
                 continue
             if cp_proj and g["projectId"] and cp_proj != g["projectId"]:
                 continue
-            has_long_write = any(s.get("action") == "agent_delegate" for s in g["steps"])
-            start_bound = g["_oldestTs"] - (60.0 if has_long_write else 5.0)
-            eng_start = g.get("_earliestEngineStartTs")
-            if isinstance(eng_start, (int, float)) and eng_start > 0.0:
-                start_bound = min(start_bound, float(eng_start) - 10.0)
-            end_bound = (time.time() + 60.0) if g["isActive"] else (g["_newestTs"] + 15.0)
             if start_bound <= cp_ts <= end_bound:
                 g["checkpoints"].append(cp)
                 break
