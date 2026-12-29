@@ -155,7 +155,7 @@ class QuotaModelsManager:
     def get_latest_5h_quotas(self) -> dict[str, int | None]:
         out: dict[str, int | None] = {eng_k: self._latest_5h_quota.get(eng_k) for eng_k, _ in _QUOTA_5H_SLOTS}
         need_load = self._quota_cache is None and not self._disk_quota_loaded
-        if need_load or any(out[k] is None for k in ("codex", "agy")):
+        if need_load or any(out[k] is None for k in ("codex", "agy", "gemini_web")):
             if self._quota_cache is not None:
                 snap = self._quota_cache[1]
             else:
@@ -233,7 +233,7 @@ class QuotaModelsManager:
         c = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._state)
         q = self._mgr._get_latest_5h_quotas() if self._mgr is not None else self.get_latest_5h_quotas()
         return format_pilot_guard_watermark(
-            codex_5h=q.get("codex"), agy_5h=q.get("agy"),
+            codex_5h=q.get("codex"), agy_5h=q.get("agy"), web_5h=q.get("gemini_web"),
             codex_enabled=bool(c.get("codexEnabled", True)), agy_enabled=bool(c.get("agyEnabled", True)),
             gemini_web_enabled=bool(c.get("geminiWebEnabled", True) or c.get("geminiWeb2Enabled", False)),
             copilot_web_enabled=bool(c.get("copilotWebEnabled", True)),

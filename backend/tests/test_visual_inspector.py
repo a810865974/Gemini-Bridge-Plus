@@ -34,7 +34,7 @@ class VisualInspectorTests(unittest.TestCase):
 
             captured_calls: list[dict] = []
 
-            def fake_call(cfg, *, jpeg_bytes, question, max_tokens=2048):
+            def fake_call(cfg, *, jpeg_bytes, question, max_tokens=2048, state_dir=None):
                 captured_calls.append({"model": cfg["model"], "bytes": len(jpeg_bytes), "question": question})
                 return "P1=1.6 MPa", {"total_tokens": 120}, 420
 
@@ -218,7 +218,7 @@ class VisualInspectorTests(unittest.TestCase):
             def __init__(self, payload: dict):
                 self._raw = json.dumps(payload).encode("utf-8")
 
-            def read(self) -> bytes:
+            def read(self, _n: int = -1) -> bytes:
                 return self._raw
 
             def __enter__(self):
@@ -236,7 +236,7 @@ class VisualInspectorTests(unittest.TestCase):
                 )
             return _FakeResp({"choices": [{"message": {"content": "", "reasoning_content": "fallback_ans"}}], "usage": {"total_tokens": 12}})
 
-        with patch.object(visual_inspector.urllib.request, "urlopen", side_effect=fake_urlopen):
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             ans, usage, _ms = visual_inspector._call_flash_vlm(
                 fake_cfg, jpeg_bytes=b"\xff\xd8\xff\xe0", question="read it",
             )

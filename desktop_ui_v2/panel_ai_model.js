@@ -318,8 +318,7 @@ export function createAiModelPanel({
     const btn = card.querySelector(".me-expand-btn");
     if (btn) {
       btn.classList.toggle("is-expanded", exp);
-      btn.setAttribute("data-gb-tip", exp ? t("ai.collapse") : t("ai.expand"));
-      btn.removeAttribute("title");
+      window.GBUiCommon.setRoundedTip(btn, exp ? t("ai.collapse") : t("ai.expand"));
     }
     const nextSlot = document.createElement("div");
     nextSlot.className = "collapse-slot";

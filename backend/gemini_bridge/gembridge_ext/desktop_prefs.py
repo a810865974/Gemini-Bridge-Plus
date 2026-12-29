@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import threading
 from typing import Any
@@ -17,6 +18,15 @@ DEFAULT_CHECKPOINT_MAX_COUNT = 100
 DEFAULT_HUD_SPLIT_RATIO = "3:1"
 DEFAULT_MENTION_PREFIX = "ArcPilot"
 
+DEFAULT_ANIMATION_PREFS: dict[str, int] = {
+    "enterMs": 320,
+    "drawerMs": 320,
+    "viewMs": 260,
+    "morphMs": 420,
+    "staggerMs": 70,
+    "loadDelayMs": 150,
+}
+
 CONSOLE_SETTING_KEYS = (
     "theme",
     "hudMaxItems",
@@ -31,6 +41,7 @@ CONSOLE_SETTING_KEYS = (
     "autoMentionPrefix",
     "taskDetailFileFilter",
     "taskDetailDiffMode",
+    "animationPrefs",
 )
 
 DEFAULT_DESKTOP_PREFS: dict[str, Any] = {
@@ -52,6 +63,7 @@ DEFAULT_DESKTOP_PREFS: dict[str, Any] = {
     "autoMentionPrefix": DEFAULT_MENTION_PREFIX,
     "taskDetailFileFilter": {"prod": True, "test": True},
     "taskDetailDiffMode": "unified",
+    "animationPrefs": dict(DEFAULT_ANIMATION_PREFS),
 }
 
 ALLOWED_KEYS = frozenset(DEFAULT_DESKTOP_PREFS)
@@ -88,6 +100,26 @@ def normalize_checkpoint_max_count(val: Any, default: int = DEFAULT_CHECKPOINT_M
     if count == 0:
         return 0
     return 100 if count <= 300 else 500
+
+
+def normalize_animation_prefs(raw: Any) -> dict[str, int]:
+    src = raw if isinstance(raw, dict) else {}
+    out: dict[str, int] = {}
+    for key, default in DEFAULT_ANIMATION_PREFS.items():
+        val = src.get(key)
+        if isinstance(val, bool) or val is None or val == "":
+            out[key] = default
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            out[key] = default
+            continue
+        if not math.isfinite(num):
+            out[key] = default
+            continue
+        out[key] = max(0, min(1000, int(round(num))))
+    return out
 
 
 def sanitize_desktop_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -141,6 +173,7 @@ def sanitize_desktop_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
         "autoMentionPrefix": mention_prefix,
         "taskDetailFileFilter": file_filter,
         "taskDetailDiffMode": diff_mode,
+        "animationPrefs": normalize_animation_prefs(src.get("animationPrefs")),
     }
 
 
@@ -179,7 +212,10 @@ def update_desktop_prefs(
         keys = allowed_keys if allowed_keys is not None else ALLOWED_KEYS
         for key in keys:
             if key in src:
-                prefs[key] = src[key]
+                if key == "animationPrefs" and isinstance(src[key], dict) and isinstance(prefs.get(key), dict):
+                    prefs[key] = {**prefs[key], **src[key]}
+                else:
+                    prefs[key] = src[key]
         return save_desktop_prefs(directory, prefs)
 
 

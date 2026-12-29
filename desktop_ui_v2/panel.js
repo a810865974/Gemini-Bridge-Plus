@@ -235,7 +235,26 @@ function switchView(view, locate) {
 
 let consoleSettingsWrite = Promise.resolve();
 let themeRevision = 0;
+let animRevision = 0;
 let lastConsoleSettings = null;
+
+const ANIM_FIELD_MAP = [
+  ["set-anim-enter", "enterMs"],
+  ["set-anim-drawer", "drawerMs"],
+  ["set-anim-view", "viewMs"],
+  ["set-anim-morph", "morphMs"],
+  ["set-anim-stagger", "staggerMs"],
+  ["set-anim-load-delay", "loadDelayMs"],
+];
+
+function syncAnimSettingsUi(prefs, { skipFocused = false } = {}) {
+  const p = prefs || window.GBUiCommon?.readAnimPrefs?.();
+  if (!p) return;
+  for (const [id, key] of ANIM_FIELD_MAP) {
+    const el = document.getElementById(id);
+    if (el && (!skipFocused || document.activeElement !== el)) el.value = String(p[key]);
+  }
+}
 
 function syncSettingsPills(res) {
   if (!res) return;
@@ -273,11 +292,16 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
   const bridge = api();
   if (!bridge || !bridge.get_console_settings) return;
   const revision = themeRevision;
+  const animRev = animRevision;
   try {
     await consoleSettingsWrite;
     const res = await bridge.get_console_settings();
     if (!res || !res.ok) return;
     if (applySavedTheme && revision === themeRevision && res.theme) applyTheme(res.theme);
+    if (animRev === animRevision && res.animationPrefs && typeof res.animationPrefs === "object") {
+      const savedAnim = window.GBUiCommon?.saveAnimPrefs?.(res.animationPrefs, { persist: false });
+      syncAnimSettingsUi(savedAnim, { skipFocused: true });
+    }
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
     const skipTicketEl = document.getElementById("set-skip-session-ticket");
@@ -464,6 +488,9 @@ function bindEvents() {
     if (event.key === "gb_plus_theme") {
       themeRevision++;
       applyTheme(localStorage.getItem("gb_plus_theme"));
+    } else if (event.key === "gb_plus_anim_prefs") {
+      animRevision++;
+      syncAnimSettingsUi(null, { skipFocused: true });
     }
   });
 
@@ -560,26 +587,11 @@ function bindEvents() {
     });
   }
 
-  const animFieldMap = [
-    ["set-anim-enter", "enterMs"],
-    ["set-anim-drawer", "drawerMs"],
-    ["set-anim-view", "viewMs"],
-    ["set-anim-morph", "morphMs"],
-    ["set-anim-stagger", "staggerMs"],
-    ["set-anim-load-delay", "loadDelayMs"],
-  ];
-  const syncAnimSettingsUi = (prefs) => {
-    const p = prefs || window.GBUiCommon?.readAnimPrefs?.();
-    if (!p) return;
-    for (const [id, key] of animFieldMap) {
-      const el = document.getElementById(id);
-      if (el) el.value = String(p[key]);
-    }
-  };
   syncAnimSettingsUi();
-  for (const [id, key] of animFieldMap) {
+  for (const [id, key] of ANIM_FIELD_MAP) {
     const el = document.getElementById(id);
     el?.addEventListener("change", () => {
+      animRevision++;
       const raw = String(el.value ?? "").trim();
       const nextVal = raw === "" ? window.GBUiCommon?.ANIM_DEFAULTS?.[key] : Number(raw);
       const saved = window.GBUiCommon?.saveAnimPrefs?.({ [key]: nextVal });
@@ -587,6 +599,7 @@ function bindEvents() {
     });
   }
   document.getElementById("btn-anim-reset")?.addEventListener("click", () => {
+    animRevision++;
     const saved = window.GBUiCommon?.resetAnimPrefs?.();
     syncAnimSettingsUi(saved);
     toast(t("settings.animResetDone"));

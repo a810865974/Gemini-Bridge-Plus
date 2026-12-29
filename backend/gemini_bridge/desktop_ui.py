@@ -118,7 +118,7 @@ def count_pending_links(directory: Path) -> int:
     if not db_path.is_file():
         return 0
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
         try:
             rows = conn.execute(
                 "SELECT data FROM records WHERE kind='pending' AND expiry>?",
@@ -286,10 +286,7 @@ RESTART_STATE_FILE = "restart_state.json"
 def save_restart_state(directory: Path, payload: dict) -> None:
     p = Path(directory).resolve() / RESTART_STATE_FILE
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = {**payload, "ts": time.time()}
-    tmp = p.parent / f".{RESTART_STATE_FILE}.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
+    write_json(p, {**payload, "ts": time.time()})
 
 
 def load_restart_state(directory: Path, *, max_age_seconds: float = 120.0) -> dict | None:
@@ -1298,6 +1295,7 @@ class DesktopBridgeApi:
             "autoMentionPrefix": str(prefs.get("autoMentionPrefix") or "ArcPilot"),
             "taskDetailFileFilter": dict(prefs.get("taskDetailFileFilter") or {"prod": True, "test": True}),
             "taskDetailDiffMode": str(prefs.get("taskDetailDiffMode") or "unified"),
+            "animationPrefs": dict(prefs.get("animationPrefs") or DEFAULT_DESKTOP_PREFS["animationPrefs"]),
         }
 
     def save_console_settings(self, settings: dict | None = None) -> dict:
@@ -1328,6 +1326,7 @@ class DesktopBridgeApi:
             "autoMentionPrefix": str(saved.get("autoMentionPrefix") or "ArcPilot"),
             "taskDetailFileFilter": dict(saved.get("taskDetailFileFilter") or {"prod": True, "test": True}),
             "taskDetailDiffMode": str(saved.get("taskDetailDiffMode") or "unified"),
+            "animationPrefs": dict(saved.get("animationPrefs") or DEFAULT_DESKTOP_PREFS["animationPrefs"]),
         }
 
     def set_always_on_top(self, enabled: bool) -> dict:
@@ -1643,7 +1642,7 @@ class ApprovalWatcher:
             return self._ro_conn
         self._close_ro_conn_locked()
         conn = sqlite3.connect(
-            f"file:{db_path}?mode=ro",
+            Path(db_path).resolve().as_uri() + "?mode=ro",
             uri=True,
             timeout=1.0,
             check_same_thread=False,

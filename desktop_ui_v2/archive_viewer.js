@@ -40,10 +40,7 @@
     },
   };
 
-  function tDiff(key) {
-    const dict = AV_DIFF_I18N[state.lang] || AV_DIFF_I18N["zh-CN"];
-    return dict[key] || AV_DIFF_I18N["zh-CN"][key] || key;
-  }
+  const tDiff = window.GBUiCommon.createTranslator(AV_DIFF_I18N, () => state.lang);
 
   function statusFileLabel(st) {
     const s = String(st || "modified").toLowerCase();
@@ -58,28 +55,14 @@
   }
 
   function confirmDelete(title, body) {
-    return new Promise((resolve) => {
-      const backdrop = document.getElementById("av-modal");
-      const tEl = document.getElementById("av-modal-title");
-      const bEl = document.getElementById("av-modal-body");
-      const okBtn = document.getElementById("av-modal-ok");
-      const cancelBtn = document.getElementById("av-modal-cancel");
-      tEl.textContent = title;
-      bEl.textContent = body;
-      backdrop.classList.remove("hidden");
-      const done = (v) => {
-        backdrop.classList.add("hidden");
-        okBtn.removeEventListener("click", onOk);
-        cancelBtn.removeEventListener("click", onCancel);
-        backdrop.removeEventListener("click", onBg);
-        resolve(v);
-      };
-      const onOk = () => done(true);
-      const onCancel = () => done(false);
-      const onBg = (e) => { if (e.target === backdrop) done(false); };
-      okBtn.addEventListener("click", onOk);
-      cancelBtn.addEventListener("click", onCancel);
-      backdrop.addEventListener("click", onBg);
+    return window.GBUiCommon.showConfirm({
+      backdrop: document.getElementById("av-modal"),
+      titleEl: document.getElementById("av-modal-title"),
+      bodyEl: document.getElementById("av-modal-body"),
+      okBtn: document.getElementById("av-modal-ok"),
+      cancelBtn: document.getElementById("av-modal-cancel"),
+      title,
+      body,
     });
   }
 

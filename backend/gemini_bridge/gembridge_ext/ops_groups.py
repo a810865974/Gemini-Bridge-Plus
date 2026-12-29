@@ -73,6 +73,7 @@ ACTION_ZH: dict[str, str] = {
     "inspect_visual": "视觉精读图片/图纸",
     "browser_list_tabs": "列出浏览器标签页",
     "browser_read_tab": "读取浏览器网页",
+    "chat_log_search": "搜索对话记录",
     "mcp_hub_search": "检索本地 MCP",
     "mcp_hub_call": "调用本地 MCP",
     "workspace_memory_read": "读取工作区记忆",
@@ -1029,12 +1030,14 @@ def _pick_alt_rec(recs: list[dict[str, Any]], step_ts: float) -> dict[str, Any]:
 
 
 def _pick_active_gw_rec(
-    gw_recs: list[dict[str, Any]], step_ts: float, step_proj: str,
+    gw_recs: list[dict[str, Any]], step_ts: float, step_proj: str, *, require_writable: bool = False,
 ) -> dict[str, Any] | None:
     if step_ts <= 0.0 or not gw_recs:
         return None
     best: tuple[float, dict[str, Any]] | None = None
     for r in gw_recs:
+        if require_writable and bool(r.get("readonly")):
+            continue
         r_proj = str(r.get("projectId") or "").strip()
         if step_proj and r_proj and step_proj != r_proj:
             continue
@@ -1117,6 +1120,8 @@ def _match_and_attribute_engine_steps(
                         rec = _pick_alt_rec(alt_chat_recs[cid], step_ts)
                     elif step.get("action") in _CLONE_SUBSTEP_ACTIONS:
                         rec = _pick_active_gw_rec(gw_recs, step_ts, step_proj)
+                    elif step.get("action") in _GEMINI_WEB_FILE_MUTATING_ACTIONS or step.get("action") == "create_directory":
+                        rec = _pick_active_gw_rec(gw_recs, step_ts, step_proj, require_writable=True)
             if rec is not None:
                 if not step.get("hiddenInSteps"):
                     rec.setdefault("subSteps", []).append({

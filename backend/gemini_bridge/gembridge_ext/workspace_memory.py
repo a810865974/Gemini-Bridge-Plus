@@ -53,16 +53,6 @@ _SECTION_ALIASES: dict[str, str] = {
     "blockers": "未决问题",
 }
 
-_SECRET_REJECT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}"),
-)
-
-
 def normalize_section(name: str) -> str:
     key = str(name or "").strip().lower()
     if key in _SECTION_ALIASES:

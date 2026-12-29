@@ -135,8 +135,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const btn = card.querySelector(".me-expand-btn");
     if (btn) {
       btn.classList.toggle("is-expanded", exp);
-      btn.setAttribute("data-gb-tip", exp ? t("plugins.tokenCollapse") : t("plugins.tokenExpand"));
-      btn.removeAttribute("title");
+      window.GBUiCommon.setRoundedTip(btn, exp ? t("plugins.tokenCollapse") : t("plugins.tokenExpand"));
     }
     const nextSlot = document.createElement("div");
     nextSlot.className = "collapse-slot";

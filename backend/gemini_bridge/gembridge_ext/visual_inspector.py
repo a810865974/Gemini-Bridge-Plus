@@ -9,17 +9,14 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import logging
 from pathlib import Path
 import shlex
 import time
 from typing import Any, Callable
-import urllib.error
-import urllib.request
 import uuid
 
-from . import ai_reviewer
+from . import ai_reviewer, flash_tool_client
 
 _SUPPORTED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
 _VISUAL_MAX_DIM = 3840
@@ -239,7 +236,8 @@ def _call_flash_vlm(
     *,
     jpeg_bytes: bytes,
     question: str,
-    max_tokens: int = 2048,
+    max_tokens: int | None = 2048,
+    state_dir: Path | None = None,
 ) -> tuple[str, dict[str, Any], int]:
     base_url = str(cfg.get("baseUrl") or cfg.get("apiBase") or "").rstrip("/")
     model = str(cfg.get("model") or "").strip()
@@ -247,63 +245,49 @@ def _call_flash_vlm(
     if not base_url or not model:
         raise RuntimeError("轻量小模型未配置完整（缺少 baseUrl 或 model）。")
 
-    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     timeout_s = ai_reviewer.resolve_llm_timeout(cfg)
+    client_cfg: dict[str, Any] = {
+        "provider": "openai",
+        "baseUrl": base_url,
+        "model": model,
+        "apiKey": api_key,
+    }
+    user_content = [
+        {"type": "text", "text": question},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+    ]
 
-    def _post(include_thinking_flag: bool) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": question},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                    ],
-                },
-            ],
-            "temperature": 0,
-        }
-        if max_tokens is not None and int(max_tokens) > 0:
-            payload["max_tokens"] = int(max_tokens)
+    def _post(include_thinking_flag: bool) -> str:
+        extra_body: dict[str, Any] = {"temperature": 0}
         if include_thinking_flag:
-            payload["enable_thinking"] = False
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        open_kwargs: dict[str, Any] = {"timeout": timeout_s} if timeout_s is not None else {}
-        with urllib.request.urlopen(req, **open_kwargs) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-    def _read_http_error(exc: urllib.error.HTTPError) -> str:
-        try:
-            return exc.read().decode("utf-8", errors="replace")[:400]
-        except Exception:
-            return ""
+            extra_body["enable_thinking"] = False
+        return flash_tool_client.post_llm_completion(
+            client_cfg,
+            _SYSTEM_PROMPT,
+            user_content=user_content,
+            extra_body=extra_body,
+            fallback_reasoning=True,
+            max_tokens=max_tokens,
+            timeout=timeout_s,
+            error_cls=ai_reviewer.LlmHttpError,
+            read_error=ai_reviewer._read_http_error_detail,
+            state_dir=state_dir,
+        )
 
     t0 = time.perf_counter()
     try:
-        body = _post(include_thinking_flag=True)
-    except urllib.error.HTTPError as exc:
-        err_text = _read_http_error(exc)
-        if exc.code == 400 and "enable_thinking" in err_text:
+        answer = _post(include_thinking_flag=True)
+    except ai_reviewer.LlmHttpError as exc:
+        if exc.code == 400 and "enable_thinking" in exc.detail:
             try:
-                body = _post(include_thinking_flag=False)
-            except urllib.error.HTTPError as exc2:
-                err_text2 = _read_http_error(exc2)
-                raise RuntimeError(f"视觉小模型请求失败 (HTTP {exc2.code}): {err_text2 or exc2.reason}") from exc2
+                answer = _post(include_thinking_flag=False)
+            except ai_reviewer.LlmHttpError as exc2:
+                raise RuntimeError(f"视觉小模型请求失败 (HTTP {exc2.code}): {exc2.detail}") from exc2
         else:
-            raise RuntimeError(f"视觉小模型请求失败 (HTTP {exc.code}): {err_text or exc.reason}") from exc
+            raise RuntimeError(f"视觉小模型请求失败 (HTTP {exc.code}): {exc.detail}") from exc
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-    choices = body.get("choices") or []
-    msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
-    answer = str(msg.get("content") or "").strip()
-    if not answer and msg.get("reasoning_content"):
-        answer = str(msg.get("reasoning_content") or "").strip()
-    usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+    usage = flash_tool_client.get_last_llm_usage()
     return answer, usage, elapsed_ms
 
 
@@ -348,7 +332,7 @@ def inspect_visual_impl(
         grid_overlay=bool(grid_overlay),
     )
 
-    answer, usage, elapsed_ms = _call_flash_vlm(cfg, jpeg_bytes=jpeg_bytes, question=clean_q)
+    answer, usage, elapsed_ms = _call_flash_vlm(cfg, jpeg_bytes=jpeg_bytes, question=clean_q, state_dir=state_dir)
     result: dict[str, Any] = {
         "ok": True,
         "path": str(target),

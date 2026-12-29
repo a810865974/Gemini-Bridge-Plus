@@ -20,6 +20,7 @@ from gemini_bridge.desktop_ui import (
 )
 from gemini_bridge.gembridge_ext.desktop_prefs import (
     CONSOLE_SETTING_KEYS,
+    DEFAULT_DESKTOP_PREFS,
     DEFAULT_HUD_MAX_ITEMS,
     update_desktop_pref,
     update_desktop_prefs,
@@ -114,6 +115,44 @@ class DesktopPrefsSsotTests(unittest.TestCase):
             )
             self.assertEqual(fallback["taskDetailFileFilter"], {"prod": True, "test": True})
             self.assertEqual(fallback["taskDetailDiffMode"], "unified")
+
+    def test_animation_prefs_persisted_zero_preserved_and_clamped(self) -> None:
+        defaults = DEFAULT_DESKTOP_PREFS["animationPrefs"]
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            self.assertEqual(load_desktop_prefs(sd)["animationPrefs"], defaults)
+
+            updated = update_desktop_prefs(
+                sd,
+                {
+                    "animationPrefs": {
+                        "enterMs": 0,
+                        "drawerMs": -50,
+                        "viewMs": 2500,
+                        "morphMs": True,
+                        "staggerMs": False,
+                        "loadDelayMs": "bad",
+                    }
+                },
+                allowed_keys=CONSOLE_SETTING_KEYS,
+            )
+            expected = {
+                "enterMs": 0,
+                "drawerMs": 0,
+                "viewMs": 1000,
+                "morphMs": defaults["morphMs"],
+                "staggerMs": defaults["staggerMs"],
+                "loadDelayMs": defaults["loadDelayMs"],
+            }
+            self.assertEqual(updated["animationPrefs"], expected)
+            self.assertEqual(load_desktop_prefs(sd)["animationPrefs"], expected)
+
+            fallback = update_desktop_prefs(
+                sd,
+                {"animationPrefs": "invalid"},
+                allowed_keys=CONSOLE_SETTING_KEYS,
+            )
+            self.assertEqual(fallback["animationPrefs"], defaults)
 
 
 class DesktopRuntimeTests(unittest.TestCase):

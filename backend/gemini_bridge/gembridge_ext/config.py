@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import threading
 
 from ..settings import read_json, state_dir, write_json
 from . import ai_reviewer
@@ -22,38 +23,41 @@ DEFAULT_TOKEN_POLICY: dict[str, bool] = {
     "diffSemanticDigest": True,
 }
 FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary", "hudCardTitle", "diffSemanticDigest"})
+_TOKEN_POLICY_LOCK = threading.RLock()
 
 
 def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
     """Load persisted token-saving / compression policy (defaults to precision-first: enabled=False)."""
     base = (directory if directory is not None else state_dir()).resolve()
-    raw = read_json(base / TOKEN_POLICY_FILENAME, {})
-    out = dict(DEFAULT_TOKEN_POLICY)
-    if isinstance(raw, dict):
-        for k in DEFAULT_TOKEN_POLICY:
-            if k in raw:
-                out[k] = bool(raw[k])
-    return out
+    with _TOKEN_POLICY_LOCK:
+        raw = read_json(base / TOKEN_POLICY_FILENAME, {})
+        out = dict(DEFAULT_TOKEN_POLICY)
+        if isinstance(raw, dict):
+            for k in DEFAULT_TOKEN_POLICY:
+                if k in raw:
+                    out[k] = bool(raw[k])
+        return out
 
 
 def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[str, bool | list[str]]:
     """Persist partial or full updates to the token-saving policy."""
     base = (directory if directory is not None else state_dir()).resolve()
-    cur = get_token_policy(base)
-    blocked = []
-    if isinstance(patch, dict):
-        requested = [k for k in DEFAULT_TOKEN_POLICY if k in FLASH_DEPENDENT_FEATURES and patch.get(k)]
-        if requested and not ai_reviewer.is_config_verified(ai_reviewer.load_review_config(base))[0]:
-            blocked = requested
-        for k in DEFAULT_TOKEN_POLICY:
-            if k in patch and k not in blocked:
-                cur[k] = bool(patch[k])
-    p = base / TOKEN_POLICY_FILENAME
-    p.parent.mkdir(parents=True, exist_ok=True)
-    write_json(p, cur)
-    if blocked:
-        return {**cur, "blockedByModelGate": blocked}
-    return cur
+    with _TOKEN_POLICY_LOCK:
+        cur = get_token_policy(base)
+        blocked = []
+        if isinstance(patch, dict):
+            requested = [k for k in DEFAULT_TOKEN_POLICY if k in FLASH_DEPENDENT_FEATURES and patch.get(k)]
+            if requested and not ai_reviewer.is_config_verified(ai_reviewer.load_review_config(base))[0]:
+                blocked = requested
+            for k in DEFAULT_TOKEN_POLICY:
+                if k in patch and k not in blocked:
+                    cur[k] = bool(patch[k])
+        p = base / TOKEN_POLICY_FILENAME
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_json(p, cur)
+        if blocked:
+            return {**cur, "blockedByModelGate": blocked}
+        return cur
 
 
 def is_token_saving_enabled(feature: str, directory: Path | None = None) -> bool:

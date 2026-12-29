@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .path_rules import IGNORED_DIRS
 from .win32_dock import (
     Win32DockFollower,
     _is_gemini_browser_title,
@@ -27,32 +28,6 @@ __all__ = [
     "get_pywebview_hwnd",
     "parse_hud_split_ratio",
 ]
-
-IGNORED_DIRS = frozenset({
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".env",
-    "dist",
-    "build",
-    "out",
-    ".next",
-    ".nuxt",
-    ".cache",
-    "target",
-    ".idea",
-    ".vscode",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    "coverage",
-    ".tox",
-    "eggs",
-})
 
 BINARY_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svgz",

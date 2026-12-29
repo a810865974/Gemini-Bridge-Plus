@@ -658,7 +658,7 @@
       const takeUiSummary = String(first.takeUiSummary || ref.takeUiSummary || "").trim();
       const takeUiSummaryStatus = String(first.takeUiSummaryStatus || ref.takeUiSummaryStatus || "").trim();
       const hasTakeUiSummary = Boolean(take && takeUiSummary) && (takeUiSummaryStatus === "ready" || Boolean(takeUiSummary));
-      const rawKey = jobId(first) || first.callId || first.id || `${first.createdAt || ""}:${engineKey}:${String(prompt || "").slice(0, 40)}`;
+      const rawKey = jobId(first) || first.callId || first.id || `${first.createdAt || ""}:${engineKey}:h_${fnv1a32Hex(prompt)}`;
       const promptRawKey = `prompt:${rawKey}`;
       const takeRawKey = `take:${rawKey}`;
       const subStepsRawKey = `substeps:${rawKey}`;
@@ -1311,53 +1311,45 @@
   const verifyFoldExpansionStorageKey = "gb_plus_verify_fold_expansion";
   const isDetailsOpen = (el) => Boolean(window.collapseAnim?.isOpen ? window.collapseAnim.isOpen(el) : el?.open);
 
-  function readExpansion() {
+  function fnv1a32Hex(text) {
+    let h = 0x811c9dc5;
+    const s = String(text || "");
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function loadBoundedMap(storageKey) {
     try {
-      return new Map(JSON.parse(window.localStorage.getItem(expansionStorageKey) || "[]"));
+      return new Map(JSON.parse(window.localStorage.getItem(storageKey) || "[]"));
     } catch {
       return new Map();
     }
   }
 
-  function readReplyRawExpansion() {
+  function saveBoundedMap(storageKey, map, max = 200) {
     try {
-      return new Map(JSON.parse(window.localStorage.getItem(replyRawExpansionStorageKey) || "[]"));
-    } catch {
-      return new Map();
-    }
-  }
-
-  function writeReplyRawExpansion(rawKey, isOpen) {
-    if (!rawKey) return;
-    const entries = readReplyRawExpansion();
-    entries.delete(rawKey);
-    entries.set(rawKey, Boolean(isOpen));
-    try {
-      window.localStorage.setItem(replyRawExpansionStorageKey, JSON.stringify([...entries].slice(-200)));
+      window.localStorage.setItem(storageKey, JSON.stringify([...map].slice(-max)));
     } catch {
       // Storage may be unavailable in the webview.
     }
   }
 
-  function readVerifyFoldExpansion() {
-    try {
-      return new Map(JSON.parse(window.localStorage.getItem(verifyFoldExpansionStorageKey) || "[]"));
-    } catch {
-      return new Map();
-    }
+  function updateBoundedMap(storageKey, entryKey, value, max = 200) {
+    if (!entryKey) return;
+    const entries = loadBoundedMap(storageKey);
+    entries.delete(entryKey);
+    entries.set(entryKey, Boolean(value));
+    saveBoundedMap(storageKey, entries, max);
   }
 
-  function writeVerifyFoldExpansion(verifyKey, isOpen) {
-    if (!verifyKey) return;
-    const entries = readVerifyFoldExpansion();
-    entries.delete(verifyKey);
-    entries.set(verifyKey, Boolean(isOpen));
-    try {
-      window.localStorage.setItem(verifyFoldExpansionStorageKey, JSON.stringify([...entries].slice(-200)));
-    } catch {
-      // Storage may be unavailable in the webview.
-    }
-  }
+  const readExpansion = () => loadBoundedMap(expansionStorageKey);
+  const readReplyRawExpansion = () => loadBoundedMap(replyRawExpansionStorageKey);
+  const writeReplyRawExpansion = (rawKey, isOpen) => updateBoundedMap(replyRawExpansionStorageKey, rawKey, isOpen);
+  const readVerifyFoldExpansion = () => loadBoundedMap(verifyFoldExpansionStorageKey);
+  const writeVerifyFoldExpansion = (verifyKey, isOpen) => updateBoundedMap(verifyFoldExpansionStorageKey, verifyKey, isOpen);
 
   const foldAnimMap = new WeakMap();
   const activeScrollAnimMap = new WeakMap();
@@ -1530,14 +1522,7 @@
       const nextOpen = isDetailsOpen(card);
       if (nextOpen === lastOpen) return;
       lastOpen = nextOpen;
-      const entries = readExpansion();
-      entries.delete(key);
-      entries.set(key, lastOpen);
-      try {
-        window.localStorage.setItem(expansionStorageKey, JSON.stringify([...entries].slice(-200)));
-      } catch {
-        // Storage may be unavailable in the webview.
-      }
+      updateBoundedMap(expansionStorageKey, key, lastOpen);
     });
   }
 

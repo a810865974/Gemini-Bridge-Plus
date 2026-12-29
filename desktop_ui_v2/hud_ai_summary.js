@@ -12,11 +12,7 @@
     renderOpsGroups,
     bumpEpoch,
   }) {
-    function setSummaryTip(el, tip) {
-      el.removeAttribute("title");
-      if (tip) el.setAttribute("data-gb-tip", tip);
-      else el.removeAttribute("data-gb-tip");
-    }
+    const setSummaryTip = (el, tip) => window.GBUiCommon.setRoundedTip(el, tip);
 
     function ownerHtml({ assignedModules = [], suggestedModules = [] }) {
       const names = assignedModules.map(m => (m.label || m.name) + (m.locked ? " 🔒" : ""));
@@ -395,10 +391,9 @@
         }
         if (!aiSummaryState.markdown) return;
         const copySeq = aiSummaryState.reqSeq;
-        const bridge = api();
-        const copyRes = bridge?.copy_text ? await bridge.copy_text(aiSummaryState.markdown) : null;
+        const ok = await window.GBUiCommon.copyText(aiSummaryState.markdown);
         if (copySeq !== aiSummaryState.reqSeq) return;
-        if (copyRes && copyRes.ok) {
+        if (ok) {
           clearTimeout(copyTimer);
           copyBtn.classList.add("is-copied");
           copyTimer = setTimeout(() => copyBtn.classList.remove("is-copied"), 1200);

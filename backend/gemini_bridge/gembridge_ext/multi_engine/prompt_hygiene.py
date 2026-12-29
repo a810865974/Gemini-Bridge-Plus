@@ -2,6 +2,7 @@ from __future__ import annotations
 from .usage import _compute_agy_usage_delta, _normalize_token_usage  # noqa: F401
 from .common import *  # noqa
 from .common import (_ANSI_RE,_EFFORT_SCALE,_FINDING_LINE_RE,_fresh_system_path,_utf8_env)
+from ..path_rules import IGNORED_DIRS, REPO_MAP_EXTRA_SKIP_DIRS
 # ---------------------------------------------------------------------------
 # Local Environment Probe & Prompt Hygiene
 # ---------------------------------------------------------------------------
@@ -508,9 +509,8 @@ def _build_workspace_snapshot(project_root: Path | None, *, max_chars: int = 800
             pass
     try:
         entries: list[str] = []
-        skip = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "dist", "build"}
         for item in sorted(root.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-            if item.name in skip:
+            if item.name in _REPO_MAP_SKIP_DIRS or item.name.lower() in _REPO_MAP_SKIP_DIRS:
                 continue
             entries.append(item.name + ("/" if item.is_dir() else ""))
             if len(entries) >= 24:
@@ -527,33 +527,7 @@ def _build_workspace_snapshot(project_root: Path | None, *, max_chars: int = 800
     return f"- Workspace snapshot: {snap}"
 
 
-_REPO_MAP_SKIP_DIRS = frozenset({
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    ".venv",
-    "venv",
-    "env",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "dist",
-    "build",
-    "out",
-    "target",
-    ".next",
-    ".nuxt",
-    ".cache",
-    "coverage",
-    ".idea",
-    ".vscode",
-    "reference_projects",
-    "vendor",
-    "third_party",
-    "Pods",
-})
+_REPO_MAP_SKIP_DIRS = IGNORED_DIRS | REPO_MAP_EXTRA_SKIP_DIRS
 
 from ..symbol_outline import (
     _REPO_MAP_CODE_EXTS,
@@ -855,6 +829,9 @@ def _build_gw_read_items(
 
 def _build_gemini_web_prefix(
     *,
+    readonly: bool = True,
+    has_verify_cmd: bool = False,
+    verify_cmds: list[str] | None = None,
     target_files: list[str] | None,
     anchors: list[dict[str, Any]] | None,
     is_followup: bool,
@@ -900,6 +877,12 @@ def _build_gemini_web_prefix(
             f'续聊复核（禁止调 file_access_scope）：请同一轮并行调用 '
             f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} 查看最新代码，勿凭记忆拒答。'
         )
+    if not readonly:
+        clean_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c or "").strip()]
+        if has_verify_cmd or clean_cmds:
+            gw_lines.append("验证策略：宿主机将在本轮结束后零额度自动运行 verify_cmds，请勿自行运行测试或语法检查，改完直接汇报。")
+        else:
+            gw_lines.append("验证策略：宿主机未配置 verify_cmds，改完后请优先使用 run_checks（勿调 run_command）运行定向语法检查与相关单测自闭环后再汇报。")
     return "\n".join(gw_lines) + "\n\n"
 
 
@@ -980,6 +963,9 @@ def build_hygiene_prefix(
         return ""
     if eng_norm in ("gemini_web", "gemini_web_2"):
         return _build_gemini_web_prefix(
+            readonly=readonly,
+            has_verify_cmd=has_verify_cmd,
+            verify_cmds=verify_cmds,
             target_files=target_files,
             anchors=anchors,
             is_followup=is_followup,

@@ -220,16 +220,8 @@
     selectedView: "overview", // overview, chat, file:<idx>, livefile:<idx>, histfile:<idx>
   };
 
-  function t(key, vars = {}) {
-    const dict = TD_I18N[state.lang] || TD_I18N["zh-CN"];
-    let str = dict[key] || TD_I18N["zh-CN"][key] || key;
-    for (const [k, v] of Object.entries(vars)) {
-      str = str.replaceAll(`{${k}}`, String(v ?? ""));
-    }
-    return str;
-  }
-
-  const { esc, api, toast, fmtFullTime: formatLocalTime, fmtTok, applyTheme, syncSavedTheme, showConfirm } = window.GBUiCommon;
+  const { esc, api, toast, fmtFullTime: formatLocalTime, fmtTok, applyTheme, syncSavedTheme, showConfirm, createTranslator } = window.GBUiCommon;
+  const t = createTranslator(TD_I18N, () => state.lang);
   const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("td.bridgeNotReady"));
 
   function applyLanguage(lang, { render = true } = {}) {
@@ -1481,12 +1473,7 @@
       if (copyBtn) {
         const text = copyBtn.dataset.copyPath || "";
         if (!text) return;
-        const bridge = api();
-        if (bridge && typeof bridge.copy_text === "function") {
-          Promise.resolve(bridge.copy_text(text)).then(() => toast(t("td.pathCopied"))).catch(() => {});
-        } else if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(() => toast(t("td.pathCopied"))).catch(() => {});
-        }
+        window.GBUiCommon.copyText(text).then((ok) => { if (ok) toast(t("td.pathCopied")); });
         return;
       }
       const jumpFile = e.target.closest("[data-jump-file]");

@@ -5,13 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import ai_reviewer, config, redactor
+from . import ai_reviewer, redactor
 
 
 def _redact(text: str, state_dir: Path | None) -> str:
-    if state_dir is not None:
-        return redactor.redact_text(text, state_dir=state_dir)
-    return config.redact_secrets(text)
+    return redactor.redact_text(text, state_dir=state_dir)
 
 DEFAULT_SCAN_CHARS = 120_000
 MAX_SCAN_CHARS = 1_000_000

@@ -11,7 +11,7 @@ from typing import Any
 
 from ..settings import state_dir as default_state_dir
 
-_FILES = ("desktop_prefs.json", "secret_url.json", "ai_reviewer.json", "config.json")
+_FILES = ("desktop_prefs.json", "secret_url.json", "ai_review.json", "config.json")
 _FIELDS = frozenset({
     "tunneltoken", "token", "apikey", "secret", "accesstoken", "refreshtoken",
     "clientsecret", "authtoken", "secretkey", "password", "passwd", "privatekey",

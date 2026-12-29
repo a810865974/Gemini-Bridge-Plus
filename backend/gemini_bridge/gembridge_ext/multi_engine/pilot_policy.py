@@ -209,6 +209,7 @@ def format_pilot_guard_watermark(
     *,
     codex_5h: int | float | None = None,
     agy_5h: int | float | None = None,
+    web_5h: int | float | None = None,
     codex_enabled: bool = True,
     agy_enabled: bool = True,
     gemini_web_enabled: bool = True,
@@ -238,7 +239,13 @@ def format_pilot_guard_watermark(
                 segments.append(f"{name}Auto=manual")
         else:
             segments.append(f"{name}=off")
-    segments.append(f"web={'on' if gemini_web_enabled else 'off'}")
+    if gemini_web_enabled:
+        if type(web_5h) in (int, float) and math.isfinite(web_5h):
+            segments.append(f"web5h={max(0, min(100, round(web_5h)))}%")
+        else:
+            segments.append("web=on")
+    else:
+        segments.append("web=off")
     if copilot_web_enabled is not None:
         segments.append(f"cw={'on' if copilot_web_enabled else 'off'}")
     if closed_loop_review is not None:

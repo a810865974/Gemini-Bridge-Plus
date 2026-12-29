@@ -846,18 +846,23 @@ def _register_scout_tools(ctx, state: Path) -> None:
     @ctx.mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def project_scout(
         question: str = "", questions: list[str] | None = None,
+        mode: str = "explore",
         project: str | None = None, worktree: str | None = None,
         max_rounds: int = DEFAULT_MAX_ROUNDS, max_calls: int = DEFAULT_MAX_CALLS,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC, max_concurrency: int = MAX_SCOUT_CONCURRENCY,
         include_evidence: bool = False,
         scout_id: str = "", wait_sec: int = DEFAULT_WAIT_SEC,
     ) -> dict[str, Any]:
-        """用已验证的小模型只读侦察项目，向配置的网关发送脱敏片段，最多并发回答 10 个问题并引用证据。
+        """用已验证的小模型只读侦察项目，向配置的网关发送脱敏片段，并发回答多个问题并引用证据（默认不限并发）。
+        mode="explore"（默认，广扫定位）或 "verify"（反证核验，假设主张可能是误报并查调用方/单测/边界，输出成立/推翻/部分成立）。
+        拆路与两段式策略：独立查点或二轮反证按 1 对 1 拆路；全仓找重复/同类隐患按横切主题拆路；强耦合上下游接缝用链式重叠（12/23）。
+        纯定位无需二轮；涉及改删代码、定性缺陷或边界红线时，广扫后对存疑/高价值结论按条并发调 mode="verify" 洗误报。
         默认等待 40s，完成即直出。超时自动转后台并返回 scoutId，再传 scout_id 继续等待。
         """
         pid, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_scout_impl, root, state, pid, question=question, questions=questions,
+            mode=mode,
             blocked_roots=(state.resolve(),),
             scout_id=scout_id, wait_sec=wait_sec,
             max_rounds=max_rounds, max_calls=max_calls, timeout_sec=timeout_sec,
@@ -1123,7 +1128,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate one workspace edit to Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "codex"/"agy". Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id only on same/overlapping-file follow-ups (note external edits; keep same effort on AGY); start fresh on new file sets or after heavy turns. Put all tests/checks in verify_cmds (zero-token host run); never ask the sub-engine to run tests in prompt."""
+        """Delegate one workspace edit to Gemini Web/Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "gemini_web"/"codex"/"agy". When web is enabled with sufficient 5h headroom and the clone can handle the edit, prefer engine="gemini_web" (explicit_override=True) to conserve AGY/Codex weekly quota; use codex/agy when web is off/low or for heavy cross-perspective debugging. Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id only on same/overlapping-file follow-ups (note external edits; keep same effort on AGY); start fresh on new file sets or after heavy turns. Default to verify_cmds (zero-token host run, saving sub-engine tool calls & quota); omit verify_cmds only when iterative live self-testing is genuinely needed."""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,

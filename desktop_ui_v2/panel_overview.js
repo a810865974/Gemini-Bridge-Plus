@@ -343,19 +343,7 @@ export function createOverviewPanel({
         const cmd = copyCliBtn.getAttribute("data-copy-cli-cmd") || "";
         const name = copyCliBtn.getAttribute("data-cli-name") || "CLI";
         if (!cmd) return;
-        let ok = false;
-        try {
-          const bridge = api();
-          if (bridge && bridge.copy_text) {
-            const res = await bridge.copy_text(cmd);
-            ok = Boolean(res && res.ok);
-          } else if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(cmd);
-            ok = true;
-          }
-        } catch (_err) {
-          ok = false;
-        }
+        const ok = await window.GBUiCommon.copyText(cmd);
         toast(ok ? t("settings.cliCmdCopied", { name }) : t("common.copyFailed"), !ok);
       }
     });
@@ -382,8 +370,8 @@ export function createOverviewPanel({
     document.getElementById("btn-copy-mcp").addEventListener("click", async () => {
       const url = document.getElementById("ov-mcp-url").textContent.trim();
       if (!url || !url.startsWith("http")) return;
-      const res = await api().copy_text(url);
-      toast(res.ok ? t("service.endpointCopied") : t("common.copyFailed"), !res.ok);
+      const ok = await window.GBUiCommon.copyText(url);
+      toast(ok ? t("service.endpointCopied") : t("common.copyFailed"), !ok);
     });
 
     document.getElementById("btn-test-conn").addEventListener("click", runDiagnostics);

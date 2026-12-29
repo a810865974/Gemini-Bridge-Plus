@@ -24,10 +24,10 @@ function createDigestRenderer(lang = "zh-CN", renderer = "digestHtml") {
   const sandbox = {
     localStorage: { getItem: () => lang },
     window: {
-      GBUiCommon: { esc },
       GeminiBridgeHud: { createCards: () => ({}), createQuota: () => ({}) },
     },
   };
+  runInNewContext(uiCommonSource, sandbox);
   runInNewContext(aiSummarySource, sandbox);
   return runInNewContext(beforeBoot + "  return aiSummary." + renderer + ";\n})();", sandbox);
 }

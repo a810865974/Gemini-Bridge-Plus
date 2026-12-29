@@ -4,11 +4,12 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import math
-import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
+
+from ..settings import write_json
 
 _LOCK = threading.RLock()
 _ORG_FILENAME = "hud_org.json"
@@ -77,9 +78,7 @@ def _load_hud_org_locked(directory: Path) -> dict[str, Any]:
 def _save_hud_org_locked(directory: Path, data: dict[str, Any]) -> dict[str, Any]:
     p = _org_path(directory)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.parent / f".{_ORG_FILENAME}.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    write_json(p, data)
     return data
 
 

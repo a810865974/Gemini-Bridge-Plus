@@ -93,7 +93,7 @@ class ProjectScoutTests(unittest.TestCase):
         self.assertIn("[E02]", messages[-1]["content"])
 
     def test_concurrent_failure_isolated(self):
-        barrier = threading.Barrier(10, timeout=5)
+        barrier = threading.Barrier(12, timeout=5)
 
         def handle(request):
             q = json.loads(request.content)["messages"][1]["content"]
@@ -103,15 +103,30 @@ class ProjectScoutTests(unittest.TestCase):
             return _sse(dict(content=q))
 
         with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-            qs = [" ", " first ", "bad", *[f"q{i}" for i in range(7)], "last", "extra"]
-            result = project_scout_impl(self.root, self.state, "p", questions=qs,
-                                        max_concurrency=20, http_client=client)
+            qs = [" ", " first ", "bad", *[f"q{i}" for i in range(8)], "last", "extra"]
+            result = project_scout_impl(self.root, self.state, "p", questions=qs, http_client=client)
         self.assertTrue(result["ok"])
-        self.assertEqual(result["concurrency"], 10)
-        self.assertEqual(result["dropped_questions"], 1)
-        first, bad, *_, last = result["results"]
-        self.assertEqual((first["answer"], last["answer"]), ("first", "last"))
+        self.assertEqual(result["concurrency"], 12)
+        self.assertEqual(result["dropped_questions"], 0)
+        first, bad, *_, extra = result["results"]
+        self.assertEqual((first["answer"], extra["answer"]), ("first", "extra"))
         self.assertEqual(bad["error"], "ConnectError")
+
+        with httpx.Client(transport=httpx.MockTransport(lambda req: _sse(dict(content="ok")))) as client:
+            capped = project_scout_impl(self.root, self.state, "p", questions=qs,
+                                        max_concurrency=3, http_client=client)
+        self.assertEqual(capped["concurrency"], 3)
+        self.assertEqual(capped["dropped_questions"], 9)
+
+    def test_rate_limit_429_retry(self):
+        with patch.object(flash_tool_client.time, "sleep") as sleep:
+            result = self.loop(
+                httpx.Response(429, headers={"Retry-After": "1"}),
+                _sse(dict(content="recovered")),
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["answer"], "recovered")
+        sleep.assert_called_once_with(1.0)
 
     def test_missing_usage_counts_tool_results(self):
         result = self.loop(_tools(), _sse(dict(content="done")), max_context_tokens=100)
@@ -299,3 +314,20 @@ class ProjectScoutTests(unittest.TestCase):
         self.assertEqual(r_default["results"][0]["evidence"], [])
         self.assertEqual(r_default["results"][0]["evidence_count"], 2)
         self.assertEqual(len(r_full["results"][0]["evidence"]), 2)
+
+    def test_verify_mode_uses_adversarial_system_prompt(self):
+        captured: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            captured.append(body["messages"][0]["content"])
+            return _sse(dict(content="结论：【推翻】误报"))
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            r_explore = project_scout_impl(self.root, self.state, "p", question="q1", http_client=client)
+            r_verify = project_scout_impl(self.root, self.state, "p", question="q2", mode="verify", http_client=client)
+        self.assertEqual(r_explore["mode"], "explore")
+        self.assertEqual(r_verify["mode"], "verify")
+        self.assertIn("只读项目侦察员", captured[0])
+        self.assertIn("只读反证核验员", captured[1])
+        self.assertIn("成立 / 推翻 / 部分成立", captured[1])

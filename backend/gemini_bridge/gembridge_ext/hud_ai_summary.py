@@ -7,8 +7,7 @@ import re
 from typing import Any
 
 from ..settings import read_json
-from . import ai_reviewer, project_memory_distiller
-from .config import redact_secrets
+from . import ai_reviewer, project_memory_distiller, redactor
 from .hub_hud_ops import _hud_checkpoint_store
 from .hud_org import apply_hud_org, load_hud_org
 from .hud_support import estimate_tokens
@@ -37,11 +36,11 @@ def _strip_hud_ai_fence(match: re.Match[str]) -> str:
     return match.group(0)
 
 
-def _hud_ai_excerpt(text: str, *, prompt: bool = False, limit: int = 0) -> str:
+def _hud_ai_excerpt(text: str, *, prompt: bool = False, limit: int = 0, state_dir: Path | None = None) -> str:
     clean = _clean_hud_text(str(text or ""), is_prompt=prompt)
     clean = _HUD_AI_FENCE.sub(_strip_hud_ai_fence, clean)
     clean = re.split(r"(?m)^diff --git ", clean, maxsplit=1)[0]
-    result = redact_secrets(clean).strip()
+    result = redactor.redact_text(clean, state_dir=state_dir).strip()
     if limit > 0 and len(result) > limit:
         return result[: limit - 1] + "…"
     return result

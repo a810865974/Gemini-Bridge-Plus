@@ -20,16 +20,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   let _meModelsSeenRequest = null;
   let _meDrawerScrollSync = null;
 
-  function _setRoundedTip(el, text) {
-    if (!el) return;
-    if (text) {
-      el.setAttribute("data-gb-tip", text);
-      el.removeAttribute("title");
-    } else {
-      el.removeAttribute("data-gb-tip");
-      el.removeAttribute("title");
-    }
-  }
+  const _setRoundedTip = (el, text) => window.GBUiCommon?.setRoundedTip?.(el, text);
 
   const _testPillTimers = new Map();
   const _testPillSeq = new Map();
@@ -694,23 +685,17 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       }
     }
     const text = buildGeminiCollabGuidePrompt();
-    try {
-      const api = window.pywebview?.api;
-      if (api?.copy_text) {
-        const res = await api.copy_text(text);
-        if (!res?.ok) throw new Error(res?.error || t("common.copyFailed"));
-      } else {
-        await navigator.clipboard.writeText(text);
-      }
-      _meFlashStatus(t("eng.guideCopied"));
-      toast(t("eng.guideCopiedHint"));
-      if (btnEl) {
-        const old = btnEl.textContent;
-        btnEl.textContent = t("common.copied");
-        setTimeout(() => { btnEl.textContent = old; }, 1600);
-      }
-    } catch (err) {
-      toast(err?.message || t("eng.guideCopyFailed"), true);
+    const ok = await window.GBUiCommon.copyText(text);
+    if (!ok) {
+      toast(t("eng.guideCopyFailed"), true);
+      return;
+    }
+    _meFlashStatus(t("eng.guideCopied"));
+    toast(t("eng.guideCopiedHint"));
+    if (btnEl) {
+      const old = btnEl.textContent;
+      btnEl.textContent = t("common.copied");
+      setTimeout(() => { btnEl.textContent = old; }, 1600);
     }
   }
 

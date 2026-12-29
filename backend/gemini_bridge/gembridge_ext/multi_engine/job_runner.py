@@ -174,11 +174,13 @@ async def run_verify_cmd(
     cmd: str,
     *,
     cancel_event: asyncio.Event | None = None,
+    timeout_sec: float = 180.0,
 ) -> tuple[int, str]:
     if cancel_event is not None and cancel_event.is_set():
         return 130, "verify_cmd cancelled before start"
     kwargs: dict[str, Any] = {
         "cwd": str(cwd.resolve()),
+        "stdin": asyncio.subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.STDOUT,
         "env": _utf8_env(),
@@ -194,27 +196,74 @@ async def run_verify_cmd(
             )
         else:
             proc = await asyncio.create_subprocess_shell(cmd, **kwargs)
-        comm_task = asyncio.create_task(proc.communicate())
-        wait_tasks: list[asyncio.Task[Any]] = [comm_task]
+
+        _MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+        _TAIL_KEEP_BYTES = 16 * 1024
+        chunks: list[bytes] = []
+        captured_bytes = 0
+        output_truncated = False
+        tail_buf = bytearray()
+
+        async def _drain_stdout() -> None:
+            nonlocal captured_bytes, output_truncated
+            if proc is None or proc.stdout is None:
+                return
+            while True:
+                chunk = await proc.stdout.read(8192)
+                if not chunk:
+                    break
+                if captured_bytes < _MAX_CAPTURE_BYTES:
+                    keep = chunk[: _MAX_CAPTURE_BYTES - captured_bytes]
+                    chunks.append(keep)
+                    captured_bytes += len(keep)
+                    if len(keep) < len(chunk):
+                        output_truncated = True
+                else:
+                    output_truncated = True
+                tail_buf.extend(chunk)
+                if len(tail_buf) > _TAIL_KEEP_BYTES:
+                    del tail_buf[: len(tail_buf) - _TAIL_KEEP_BYTES]
+
+        drain_task = asyncio.create_task(_drain_stdout())
+        wait_proc_task = asyncio.create_task(proc.wait())
+        wait_tasks: list[asyncio.Task[Any]] = [wait_proc_task]
         cancel_task: asyncio.Task[Any] | None = None
         if cancel_event is not None:
             cancel_task = asyncio.create_task(cancel_event.wait())
             wait_tasks.append(cancel_task)
         try:
-            done, _ = await asyncio.wait(wait_tasks, timeout=180.0, return_when=asyncio.FIRST_COMPLETED)
-            if comm_task in done:
-                out_b, _ = comm_task.result()
-                return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
-            await _terminate_subprocess_tree(proc)
-            if not comm_task.done():
-                comm_task.cancel()
+            done, _ = await asyncio.wait(wait_tasks, timeout=timeout_sec, return_when=asyncio.FIRST_COMPLETED)
+            if wait_proc_task in done:
+                drain_timed_out = False
                 try:
-                    await comm_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                    await asyncio.wait_for(drain_task, timeout=2.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    drain_timed_out = True
+                    if not drain_task.done():
+                        drain_task.cancel()
+                        try:
+                            await drain_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                output = b"".join(chunks).decode("utf-8", errors="replace")
+                if output_truncated:
+                    output += "\n[verify_cmd output truncated at 4 MiB]"
+                if drain_timed_out:
+                    output += "\n[verify_cmd stdout drain timed out after process exit; output may be incomplete]"
+                return int(proc.returncode or 0), output
+            await _terminate_subprocess_tree(proc)
+            for t in (wait_proc_task, drain_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            partial = bytes(tail_buf).decode("utf-8", errors="replace").strip()
+            tail = f"\n--- partial output ---\n{partial[-4000:]}" if partial else ""
             if cancel_task is not None and cancel_task in done:
-                return 130, "verify_cmd cancelled by user"
-            return 124, "verify_cmd timed out after 180s"
+                return 130, f"verify_cmd cancelled by user{tail}"
+            return 124, f"verify_cmd timed out after {int(timeout_sec)}s{tail}"
         finally:
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()

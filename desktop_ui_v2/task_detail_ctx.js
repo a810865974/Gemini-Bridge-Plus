@@ -123,22 +123,9 @@
     };
 
     const copyPlainText = async (text, okMsg) => {
-      const bridge = api();
-      try {
-        if (bridge && typeof bridge.copy_text === "function") {
-          const res = await bridge.copy_text(text);
-          if (res && res.ok === false) throw new Error();
-        } else if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(text);
-        } else {
-          throw new Error();
-        }
-        toast(okMsg);
-        return true;
-      } catch {
-        toast(state.lang === "en" ? "Copy failed" : "复制失败");
-        return false;
-      }
+      const ok = await window.GBUiCommon.copyText(text);
+      toast(ok ? okMsg : (state.lang === "en" ? "Copy failed" : "复制失败"));
+      return ok;
     };
 
     mainEl.addEventListener("contextmenu", (e) => {

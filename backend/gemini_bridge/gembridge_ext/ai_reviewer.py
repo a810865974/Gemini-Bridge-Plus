@@ -104,7 +104,8 @@ _DYNAMIC_OR_SCRIPT_CMD_RE = re.compile(
 _SENSITIVE_PATH_RE = re.compile(
     r"(?i)(?:^|[\\/])(?:"
     r"\.env(?:\.[^\\/]+)?$"
-    r"|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$"
+    r"|id_(?:rsa|dsa|ecdsa|ed25519)[^\\/]*$"
+    r"|[^\\/]+\.(?:pem|key)$"
     r"|\.ssh[\\/]"
     r"|\.git[\\/](?:hooks|config)"
     r"|credentials\.json$|secrets?\.(?:json|ya?ml|toml|txt)$"
@@ -130,6 +131,12 @@ _READ_ONLY_ACTIONS = {
     "project_memory",
     "project_scout",
     "mcp_hub_search",
+    "project_inspect",
+    "parse_doc",
+    "inspect_visual",
+    "browser_list_tabs",
+    "browser_read_tab",
+    "chat_log_search",
 }
 
 _HIGH_RISK_ACTIONS = {
@@ -500,7 +507,7 @@ class LlmHttpError(RuntimeError):
 
 
 def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
-    from .config import redact_secrets
+    from . import redactor
 
     raw_text = ""
     try:
@@ -534,7 +541,7 @@ def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
             detail = " ".join(raw_text.split())
     if not detail:
         detail = str(getattr(exc, "reason", "") or "").strip()
-    return redact_secrets(detail)[:240]
+    return redactor.redact_text(detail)[:240]
 
 
 def call_llm_with_usage(

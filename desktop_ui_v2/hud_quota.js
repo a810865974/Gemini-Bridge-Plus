@@ -41,16 +41,7 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) 
     if (el) el.classList.toggle("is-loading", next > 0);
   }
 
-  function setRoundedTip(el, text) {
-    if (!el) return;
-    if (text) {
-      el.setAttribute("data-gb-tip", text);
-      el.removeAttribute("title");
-    } else {
-      el.removeAttribute("data-gb-tip");
-      el.removeAttribute("title");
-    }
-  }
+  const setRoundedTip = (el, text) => window.GBUiCommon?.setRoundedTip?.(el, text);
 
   function formatLocalMdHm(raw) {
     if (raw === null || raw === undefined || raw === "") return "";

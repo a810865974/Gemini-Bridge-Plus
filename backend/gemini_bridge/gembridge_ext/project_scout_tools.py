@@ -10,17 +10,14 @@ from pathlib import Path
 
 from . import project_memory_ops, redactor
 from .config import is_link_or_junction
+from .path_rules import IGNORED_DIRS, is_sensitive_credential_name
 
-_SKIP = {".git", "node_modules", "__pycache__", "build", "dist", ".venv", "venv",
-         ".pytest_cache", ".ruff_cache"}
 _SOURCE = set("""
 .py .pyi .js .mjs .cjs .ts .tsx .jsx .vue .svelte .html .css .scss .less .go .rs .java .kt
 .c .cc .cpp .h .hpp .cs .rb .php .swift .dart .scala .lua .sh .ps1 .bat .cmd .sql .md .rst
 .txt .json .toml .yaml .yml .xml .ini .cfg .gradle .proto .cmake .fs .ex .exs .r .pl .zig
 """.split())
 _OUTSIDE = "ERROR: path outside project root"
-_SENSITIVE = ("credentials.json", "secrets.json", ".env", ".env.*", "*.pem", "*.key",
-              "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*")
 
 
 def _schema(name: str, description: str, properties: dict, *required: str) -> dict:
@@ -65,10 +62,10 @@ def _checked(root: Path, value: str, *, blocked_roots=()) -> Path:
     path = raw.resolve()
     if not path.is_relative_to(root) or any(path.is_relative_to(p) for p in blocked_roots):
         raise PermissionError
-    if any(p.lower() in _SKIP for p in path.relative_to(root).parts):
-        raise FileNotFoundError
-    if any(fnmatch(name.casefold(), pattern) for name in (raw.name, path.name) for pattern in _SENSITIVE):
+    if is_sensitive_credential_name(raw.name) or is_sensitive_credential_name(path.name):
         raise PermissionError
+    if any(p.lower() in IGNORED_DIRS for p in path.relative_to(root).parts):
+        raise FileNotFoundError
     return path
 
 
@@ -83,7 +80,7 @@ def _files(root: Path, base: Path, pattern: str, blocked_roots) -> Iterator[Path
         return
     for directory, dirs, names in os.walk(base):
         parent = Path(directory)
-        dirs[:] = sorted(d for d in dirs if d.lower() not in _SKIP
+        dirs[:] = sorted(d for d in dirs if d.lower() not in IGNORED_DIRS
                          and parent / d not in blocked_roots and not is_link_or_junction(parent / d))
         for name in sorted(names):
             path = parent / name

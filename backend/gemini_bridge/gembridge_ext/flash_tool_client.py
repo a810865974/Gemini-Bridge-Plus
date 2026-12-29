@@ -142,16 +142,32 @@ def run_tool_loop(
                     ))
                 else:
                     body["tools"] = tools
-                try:
-                    response = _stream(client, cfg, body, deadline, idle_timeout_sec)
-                except httpx.HTTPStatusError as exc:
-                    if not include_usage or exc.response.status_code != 400:
+                for attempt in range(3):
+                    try:
+                        response = _stream(client, cfg, body, deadline, idle_timeout_sec)
+                        break
+                    except httpx.HTTPStatusError as exc:
+                        code = exc.response.status_code
+                        if code == 400 and include_usage:
+                            include_usage = False
+                            del body["stream_options"]
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise TimeoutError from exc
+                            continue
+                        if code == 429 and attempt < 2:
+                            raw_ra = exc.response.headers.get("Retry-After", "")
+                            try:
+                                delay = max(0.5, min(5.0, float(raw_ra)))
+                            except ValueError:
+                                delay = float(attempt + 1)
+                            if deadline is not None:
+                                rem_wait = deadline - time.monotonic()
+                                if rem_wait <= 0:
+                                    raise TimeoutError from exc
+                                delay = min(delay, rem_wait)
+                            time.sleep(delay)
+                            continue
                         raise
-                    include_usage = False
-                    del body["stream_options"]
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise TimeoutError from exc
-                    response = _stream(client, cfg, body, deadline, idle_timeout_sec)
                 answer, reasoning, calls, finish, round_prompt_tokens = response
                 if round_prompt_tokens > 0:
                     prompt_tokens = round_prompt_tokens
@@ -240,60 +256,96 @@ def extract_response_usage(payload: Any, provider: str) -> dict[str, int]:
 def post_llm_completion(
     cfg: dict[str, Any],
     system_prompt: str,
-    user_prompt: str,
+    user_prompt: str = "",
     *,
+    user_content: list[dict[str, Any]] | None = None,
+    extra_body: dict[str, Any] | None = None,
+    fallback_reasoning: bool = False,
     max_tokens: int | None = 400,
     timeout: float | None = None,
     error_cls: type[Exception] = RuntimeError,
     read_error: Callable[[urllib.error.HTTPError], str] | None = None,
+    state_dir: Path | None = None,
 ) -> str:
-    from .config import redact_secrets
+    from . import redactor
 
     _llm_usage.value = {}
-    user_prompt = redact_secrets(user_prompt)
     provider = cfg["provider"]
     base_url = cfg["baseUrl"].rstrip("/")
     model = cfg["model"]
     api_key = cfg["apiKey"]
 
     if provider == "gemini":
+        redacted_prompt = redactor.redact_text(user_prompt, state_dir=state_dir)
         url = f"{base_url}/models/{urllib.parse.quote(model, safe='')}:generateContent"
         if api_key:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}key={urllib.parse.quote(api_key, safe='')}"
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "contents": [{"role": "user", "parts": [{"text": redacted_prompt}]}],
             "generationConfig": {
                 "temperature": 0.1,
                 "responseMimeType": "application/json",
-                **({"maxOutputTokens": int(max_tokens)} if max_tokens is not None else {}),
+                **({"maxOutputTokens": int(max_tokens)} if max_tokens is not None and int(max_tokens) > 0 else {}),
             },
         }
         headers = {"Content-Type": "application/json", "User-Agent": "Gemini-Bridge-Plus-Reviewer/1.0"}
     else:
+        if user_content is not None:
+            user_msg_content: Any = [
+                {**item, "text": redactor.redact_text(str(item.get("text") or ""), state_dir=state_dir)}
+                if isinstance(item, dict) and item.get("type") == "text"
+                else item
+                for item in user_content
+            ]
+        else:
+            user_msg_content = redactor.redact_text(user_prompt, state_dir=state_dir)
         url = f"{base_url}/chat/completions" if not base_url.endswith("/chat/completions") else base_url
         body = {
             "model": model,
             "temperature": 0.1,
-            **({"max_tokens": int(max_tokens)} if max_tokens is not None else {}),
+            **({"max_tokens": int(max_tokens)} if max_tokens is not None and int(max_tokens) > 0 else {}),
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_msg_content},
             ],
         }
+        if extra_body:
+            body.update(extra_body)
         headers = {"Content-Type": "application/json", "User-Agent": "Gemini-Bridge-Plus-Reviewer/1.0"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
     urlopen_kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
-    try:
-        with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
-            payload = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        detail = read_error(exc) if read_error else str(exc)
-        raise error_cls(exc.code, detail) from exc
+    payload: dict[str, Any] = {}
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
+                payload = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 2:
+                raw_ra = exc.headers.get("Retry-After", "") if getattr(exc, "headers", None) else ""
+                try:
+                    delay = max(0.5, min(5.0, float(raw_ra)))
+                except (TypeError, ValueError):
+                    delay = float(attempt + 1)
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                time.sleep(delay)
+                continue
+            try:
+                detail = read_error(exc) if read_error else str(exc)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            raise error_cls(exc.code, detail) from exc
 
     _llm_usage.value = extract_response_usage(payload, provider)
     if provider == "gemini":
@@ -302,8 +354,12 @@ def post_llm_completion(
         return "".join(str(p.get("text") or "") for p in parts).strip()
 
     choices = payload.get("choices") or []
-    msg = (choices[0].get("message") or {}) if choices else {}
+    msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
     content = msg.get("content")
     if isinstance(content, list):
-        return "".join(str(item.get("text") or "") for item in content if isinstance(item, dict)).strip()
-    return str(content or "").strip()
+        answer = "".join(str(item.get("text") or "") for item in content if isinstance(item, dict)).strip()
+    else:
+        answer = str(content or "").strip()
+    if not answer and fallback_reasoning and msg.get("reasoning_content"):
+        answer = str(msg.get("reasoning_content") or "").strip()
+    return answer

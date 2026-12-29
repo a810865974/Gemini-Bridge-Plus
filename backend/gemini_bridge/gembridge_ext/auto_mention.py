@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -13,6 +12,7 @@ import threading
 import time
 from typing import Callable
 
+from ..settings import write_json
 from . import gemini_client_state
 from .gemini_uia import (
     CLSID_CUIAUTOMATION,
@@ -200,9 +200,7 @@ class AutoMentionStateMachine:
             payload = {"version": 1, "activatedChats": list(self._activated_chats[-self.max_chats :])}
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self._state_path)
+            write_json(self._state_path, payload)
         except OSError:
             pass
 

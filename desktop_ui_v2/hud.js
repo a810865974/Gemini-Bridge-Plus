@@ -219,7 +219,8 @@
     lastHudBatchVersion: "",
   };
 
-  const { api, esc, fmtTok, applyTheme, syncSavedTheme, showConfirm } = window.GBUiCommon;
+  const { api, esc, fmtTok, applyTheme, syncSavedTheme, showConfirm, createTranslator } = window.GBUiCommon;
+  const t = createTranslator(HUD_I18N, () => state.lang);
   const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("hud.bridgeNotReady"));
   const toast = (msg, isErr = false) => window.GBUiCommon.toast(msg, isErr, 3200);
 
@@ -244,15 +245,6 @@
       bumpEpoch: () => { _hudStateEpoch += 1; },
     })
     : null;
-
-  function t(key, vars = {}) {
-    const dict = HUD_I18N[state.lang] || HUD_I18N["zh-CN"];
-    let str = dict[key] || HUD_I18N["zh-CN"][key] || key;
-    for (const [k, v] of Object.entries(vars)) {
-      str = str.replaceAll(`{${k}}`, String(v ?? ""));
-    }
-    return str;
-  }
 
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
@@ -679,8 +671,8 @@
             toast(res.error?.message || t("hud.handoffFail"), true);
             return;
           }
-          const copyRes = await api().copy_text(res.data.markdown);
-          if (copyRes && copyRes.ok) {
+          const ok = await window.GBUiCommon.copyText(res.data.markdown);
+          if (ok) {
             toast(t("hud.handoffOk", { tokens: fmtTok(res.data.estimatedTokens || 0) }));
           } else {
             toast(t("hud.copyFail"), true);

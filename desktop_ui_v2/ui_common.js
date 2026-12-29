@@ -88,6 +88,23 @@
     return segs.join(" | ");
   }
 
+  async function copyText(text) {
+    const value = String(text ?? "");
+    try {
+      const bridge = api();
+      if (bridge && typeof bridge.copy_text === "function") {
+        const res = await bridge.copy_text(value);
+        if (res && typeof res === "object" && res.ok === false) return false;
+        return res !== false;
+      }
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function showConfirm({
     backdrop, titleEl, bodyEl, okBtn, cancelBtn,
     title = "", body = "", okLabel = "", cancelLabel = "",
@@ -99,8 +116,8 @@
       }
       titleEl.textContent = title || "";
       bodyEl.textContent = body || "";
-      okBtn.textContent = okLabel || "";
-      cancelBtn.textContent = cancelLabel || "";
+      if (typeof okLabel === "string" && okLabel) okBtn.textContent = okLabel;
+      if (typeof cancelLabel === "string" && cancelLabel) cancelBtn.textContent = cancelLabel;
       backdrop.classList.remove("hidden");
 
       const cleanup = (result) => {
@@ -108,6 +125,7 @@
         okBtn.removeEventListener("click", onOk);
         cancelBtn.removeEventListener("click", onCancel);
         backdrop.removeEventListener("click", onBackdrop);
+        document.removeEventListener("keydown", onKeyDown, true);
         resolve(result);
       };
       const onOk = () => cleanup(true);
@@ -115,9 +133,16 @@
       const onBackdrop = (ev) => {
         if (ev.target === backdrop) cleanup(false);
       };
+      const onKeyDown = (ev) => {
+        if (ev.key === "Escape") {
+          ev.stopPropagation();
+          cleanup(false);
+        }
+      };
       okBtn.addEventListener("click", onOk);
       cancelBtn.addEventListener("click", onCancel);
       backdrop.addEventListener("click", onBackdrop);
+      document.addEventListener("keydown", onKeyDown, true);
     });
   }
 
@@ -130,10 +155,17 @@
   async function syncSavedTheme() {
     try {
       const current = localStorage.getItem("gb_plus_theme");
+      const currentAnim = localStorage.getItem(ANIM_STORAGE_KEY);
       const settings = await api()?.get_console_settings?.();
-      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
+      if (!settings?.ok) return;
+      if (settings.theme && current === localStorage.getItem("gb_plus_theme")) {
         localStorage.setItem("gb_plus_theme", settings.theme);
         applyTheme();
+      }
+      if (settings.animationPrefs && currentAnim === localStorage.getItem(ANIM_STORAGE_KEY)) {
+        const next = clampAnimPrefs(settings.animationPrefs);
+        localStorage.setItem(ANIM_STORAGE_KEY, JSON.stringify(next));
+        applyAnimPrefs(next);
       }
     } catch (_) {}
   }
@@ -146,7 +178,12 @@
     const out = { ...ANIM_DEFAULTS };
     if (!raw || typeof raw !== "object") return out;
     for (const [k, defVal] of Object.entries(ANIM_DEFAULTS)) {
-      const n = Number(raw[k]);
+      const v = raw[k];
+      if (v === null || v === undefined || v === "" || typeof v === "boolean") {
+        out[k] = defVal;
+        continue;
+      }
+      const n = Number(v);
       if (Number.isFinite(n)) out[k] = Math.max(0, Math.min(ANIM_MAX_MS, Math.round(n)));
       else out[k] = defVal;
     }
@@ -177,16 +214,62 @@
     return p;
   }
 
-  function saveAnimPrefs(patch) {
+  let _animPersistTimer = null;
+
+  function _persistAnimPrefs(next, immediate = false) {
+    if (_animPersistTimer !== null) {
+      clearTimeout(_animPersistTimer);
+      _animPersistTimer = null;
+    }
+    const write = () => {
+      _animPersistTimer = null;
+      try {
+        Promise.resolve(api()?.save_console_settings?.({ animationPrefs: next })).catch(() => {});
+      } catch (_) {}
+    };
+    if (immediate) write();
+    else _animPersistTimer = setTimeout(write, 200);
+  }
+
+  function saveAnimPrefs(patch, { persist = true, immediate = false } = {}) {
     const next = clampAnimPrefs({ ...readAnimPrefs(), ...(patch || {}) });
     try {
       localStorage.setItem(ANIM_STORAGE_KEY, JSON.stringify(next));
     } catch (_) {}
+    if (persist) _persistAnimPrefs(next, immediate);
     return applyAnimPrefs(next);
   }
 
   function resetAnimPrefs() {
-    return saveAnimPrefs(ANIM_DEFAULTS);
+    return saveAnimPrefs(ANIM_DEFAULTS, { persist: true, immediate: true });
+  }
+
+  function createTranslator(dictByLang, getLang) {
+    const table = dictByLang && typeof dictByLang === "object" ? dictByLang : {};
+    const readLang = typeof getLang === "function" ? getLang : () => "zh-CN";
+    return function t(key, vars = {}) {
+      const lang = readLang();
+      const fallback = table["zh-CN"] || {};
+      const dict = table[lang] || fallback;
+      let str = dict[key] || fallback[key] || key;
+      if (vars && typeof vars === "object") {
+        for (const [k, v] of Object.entries(vars)) {
+          str = str.replaceAll(`{${k}}`, String(v ?? ""));
+        }
+      }
+      return str;
+    };
+  }
+
+  function setRoundedTip(el, text) {
+    if (!el) return;
+    if (text) {
+      el.setAttribute("data-gb-tip", text);
+      el.removeAttribute("title");
+    } else {
+      el.removeAttribute("data-gb-tip");
+      el.removeAttribute("title");
+    }
   }
 
   const GBUiCommon = {
@@ -194,12 +277,15 @@
     dispatch,
     esc,
     toast,
+    copyText,
     fmtTime,
     fmtFullTime,
     fmtTok,
     fmtTokDetail,
     fmtQuota,
     showConfirm,
+    createTranslator,
+    setRoundedTip,
     applyTheme,
     syncSavedTheme,
     ANIM_DEFAULTS,
