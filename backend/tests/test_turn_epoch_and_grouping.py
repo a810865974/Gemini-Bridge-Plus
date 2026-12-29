@@ -62,7 +62,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
 
     def test_same_turn_id_never_splits_after_long_wait(self) -> None:
         base_ts = 1_760_000_000.0
-        tid = probe.compute_turn_id("chat_1", "实现多引擎菜单并发布")
+        tid = "turn-1"
         activity = [
             _act(1, "read_file", base_ts, chat_id="chat_1", turn_id=tid, turn_prompt="实现多引擎菜单并发布"),
             _act(2, "workspace_memory_update", base_ts + 10, chat_id="chat_1", turn_id=tid, turn_prompt="实现多引擎菜单并发布"),
@@ -83,7 +83,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
 
     def test_card_stays_active_while_generating_after_git_ship(self) -> None:
         old_ts = 1_760_000_000.0
-        tid = probe.compute_turn_id("chat_active", "分批提交后继续审核")
+        tid = "turn-active-1"
         activity = [
             _act(1, "git_ship", old_ts, chat_id="chat_active", turn_id=tid, turn_prompt="分批提交后继续审核"),
         ]
@@ -97,8 +97,8 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
 
     def test_agent_job_status_advances_newest_ts_for_checkpoints_and_order(self) -> None:
         base_ts = 1_760_000_000.0
-        tid_a = probe.compute_turn_id("chat_order", "长耗时子引擎任务")
-        tid_b = probe.compute_turn_id("chat_order", "中间短任务")
+        tid_a = "turn-order-a"
+        tid_b = "turn-order-b"
         activity = [
             _act(1, "agent_delegate", base_ts, chat_id="chat_order", turn_id=tid_a, turn_prompt="长耗时子引擎任务", job_id="me_200_1234"),
             _act(2, "read_file", base_ts + 50, chat_id="chat_order", turn_id=tid_b, turn_prompt="中间短任务"),
@@ -238,8 +238,8 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
 
     def test_late_completed_agent_job_status_does_not_bump_old_card_to_top(self) -> None:
         base_ts = 1_760_000_000.0
-        tid_a = probe.compute_turn_id("chat_late", "很久之前的任务")
-        tid_b = probe.compute_turn_id("chat_late", "较新的任务")
+        tid_a = "turn-late-a"
+        tid_b = "turn-late-b"
         activity = [
             _act(1, "agent_delegate", base_ts, chat_id="chat_late", turn_id=tid_a, turn_prompt="很久之前的任务", job_id="me_old_1"),
             _act(2, "read_file", base_ts + 100, chat_id="chat_late", turn_id=tid_b, turn_prompt="较新的任务"),

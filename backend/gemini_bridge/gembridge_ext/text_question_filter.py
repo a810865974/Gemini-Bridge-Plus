@@ -18,7 +18,6 @@ DEFAULT_CHUNK_OVERLAP = 400
 DEFAULT_MAX_CHUNKS = 10
 MIN_RETURN_CHARS = 1_000
 MAX_RETURN_CHARS = 60_000
-_MIN_LLM_TIMEOUT_SEC = 30.0
 _MAX_WORKERS = 10
 
 _SINGLE_SYSTEM_PROMPT = (
@@ -228,7 +227,7 @@ def filter_text_by_question(
 
     spans = _plan_chunks(len(window), c_size, c_overlap, c_max)
     scanned_end = offset + (spans[-1][1] if spans else 0)
-    call_cfg = ai_reviewer.with_min_timeout(cfg, _MIN_LLM_TIMEOUT_SEC)
+    call_cfg = ai_reviewer.with_min_timeout(cfg)
     safe_label = _redact(str(source_label or "").strip(), state_dir)
     header = f"Source: {safe_label}\n" if safe_label else ""
 

@@ -113,6 +113,9 @@ DEFAULT_SYNC_GRACE_SEC = 40
 DELEGATE_GUARDRAILS = True
 DEFAULT_IDLE_TIMEOUT_SEC = 0.0
 LIVE_PREVIEW_CHARS = 2400
+DEFAULT_GEMINI_WEB_PORT = 9222
+DEFAULT_GEMINI_WEB2_PORT = 9223
+DEFAULT_GEMINI_WEB2_PROFILE_DIR = ".gemini-web-profile-2"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",
@@ -135,12 +138,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebMinSendIntervalSec": 4,
     "geminiWebCooldownSec": 120,
     "geminiWebStallTimeoutSec": 90,
-    "geminiWebPort": 9222,
+    "geminiWebPort": DEFAULT_GEMINI_WEB_PORT,
     "geminiWebProfileDir": "",
     "geminiWeb2Enabled": False,
     "hostQuotaEnabled": True,
     "hostChatSyncEnabled": False,
-    "geminiWeb2Port": 9223,
+    "geminiWeb2Port": DEFAULT_GEMINI_WEB2_PORT,
     "geminiWeb2ProfileDir": "",
     "geminiWebSwitchThresholdPct": 15,
     "geminiWebChromePath": "",

@@ -803,34 +803,11 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
   }
 
   async function handleClick(e, next) {
-    const presetBtn = e.target.closest("[data-hub-add-preset]");
-    if (presetBtn) {
-      const pid = presetBtn.dataset.hubAddPreset;
-      const res = await mutateHub("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
-      if (!res.ok) return toast(res.error?.message || t("plugins.presetAddFailed"), true);
-      toast(t("plugins.presetAdded", { name: pid }));
-      return;
-    }
-
     const impBtn = e.target.closest("[data-hub-import]");
     if (impBtn) {
       const res = await mutateHub("hub.import", { sourcePath: impBtn.dataset.hubImport, mode: "catalog" });
       if (!res.ok) return toast(res.error?.message || t("plugins.importFailed"), true);
       toast(t("plugins.imported"));
-      return;
-    }
-
-    const togBtn = e.target.closest("[data-hub-toggle]");
-    if (togBtn) {
-      const res = await mutateHub("hub.toggle", { name: togBtn.dataset.hubToggle, enabled: togBtn.dataset.nextEnabled === "1" });
-      if (!res.ok) return toast(res.error?.message || t("common.toggleFailed"), true);
-      return;
-    }
-
-    const modeBtn = e.target.closest("[data-hub-mode]");
-    if (modeBtn) {
-      const res = await mutateHub("hub.toggle", { name: modeBtn.dataset.hubMode, mode: modeBtn.dataset.nextMode });
-      if (!res.ok) return toast(res.error?.message || t("plugins.modeFailed"), true);
       return;
     }
 

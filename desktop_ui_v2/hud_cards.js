@@ -1,7 +1,7 @@
 "use strict";
 
 window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispatch, api, toast, onBeforeDomUpdate }) {
-  const { ENGINE_META } = window.gbLabels;
+  const { ENGINE_META, CHAT_SYNC_BUSY_STATUSES } = window.gbLabels;
   const uiCommon = (typeof window !== "undefined" && window.GBUiCommon) || {};
   const fmtTokDetail = uiCommon.fmtTokDetail || (() => "");
   const fmtQuota = uiCommon.fmtQuota || (() => "");
@@ -471,7 +471,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const filesPill = g.fileCount
         ? `<span class="pill hud-files-pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
-      const chatSyncing = ["queued", "syncing", "waiting", "retrying"].includes(g.chatSyncState?.status);
+      const chatSyncing = CHAT_SYNC_BUSY_STATUSES.includes(g.chatSyncState?.status);
       const chatNeedsCatchUp = Boolean(g.chatCanCatchUp || (!g.isActive && !chatSyncing && g.chatSyncState?.hasMoreHistory));
       const missing = chatNeedsCatchUp ? esc(t("hud.chatMissingBadge")) : "";
       const chatPill = missing ? `<span class="pill warn hud-chat-missing-pill" title="${missing}">${missing}</span>` : "";
@@ -511,7 +511,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const rawSummary = String(st.summary || "");
               const actionLabel = window.gbLabels.formatActionLabel(st.action, state.lang);
               let labelHtml = "";
-              const id = st.jobId || st.jobRef?.jobId;
               const ref = st.jobRef || {};
               const engine = String(st.engine || ref.engine || "").toLowerCase();
               const isGeminiWebStep = engine === "gemini_web" || engine === "gemini_web_2";

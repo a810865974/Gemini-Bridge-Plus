@@ -14,6 +14,8 @@ from .agy_acp import _should_use_agy_acp, run_agy_acp_probe
 from .agy_runner import _fetch_agy_models_official
 from .codex_rpc import CodexRpcClient
 from .common import (
+    DEFAULT_GEMINI_WEB2_PORT,
+    DEFAULT_GEMINI_WEB_PORT,
     MODELS_CACHE_FILENAME,
     MODELS_CACHE_TTL_SEC,
     NEW_MODELS_SEEN_TTL_SEC,
@@ -39,11 +41,17 @@ _QUOTA_5H_SLOTS = (
     ("gemini_web", "web5h"),
     ("gemini_web_2", "web2_5h"),
 )
+_QUOTA_AFTER_SLOTS: dict[str, tuple[tuple[str, str], ...]] = {
+    "codex": (("gpt5h", "codex5h"), ("gpt7d", "codex7d")),
+    "agy": (("agy5h", "agy5h"), ("agy7d", "agy7d")),
+    "gemini_web": (("web5h", "web5h"), ("web7d", "web7d")),
+    "gemini_web_2": (("web5h", "web2_5h"), ("web7d", "web2_7d")),
+}
 
 
 async def _test_copilot_web(state: Any) -> dict[str, Any]:
     cfg = get_multi_engine_config(state)
-    port = int(cfg.get("geminiWebPort") or 9222)
+    port = int(cfg.get("geminiWebPort") or DEFAULT_GEMINI_WEB_PORT)
     probe = get_copilot_web_status
     return await probe(port=port)
 
@@ -332,7 +340,7 @@ class QuotaModelsManager:
     ) -> dict[str, Any]:
         from ..gemini_web.usage_quota import fetch_gemini_web_quota
 
-        port = int(cfg.get("geminiWeb2Port") or 9223) if engine == "gemini_web_2" else int(cfg.get("geminiWebPort") or 9222)
+        port = int(cfg.get("geminiWeb2Port") or DEFAULT_GEMINI_WEB2_PORT) if engine == "gemini_web_2" else int(cfg.get("geminiWebPort") or DEFAULT_GEMINI_WEB_PORT)
         try:
             return await fetch_gemini_web_quota(port=port, force_reload=force_reload, timeout_s=12.0)
         except Exception as exc:
@@ -460,6 +468,20 @@ class QuotaModelsManager:
             for m in markers:
                 self._clear_inflight_marker(m)
 
+    def _extract_quota_after(self, engine: str, parsed: dict[str, Any] | None) -> dict[str, int]:
+        out: dict[str, int] = {}
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            return out
+        record_cooldown = engine in ("codex", "agy") and self._mgr is not None
+        for slot_key, out_key in _QUOTA_AFTER_SLOTS.get(engine, ()):
+            info = parsed.get(slot_key) or {}
+            rem = info.get("remaining")
+            if isinstance(rem, int):
+                out[out_key] = int(rem)
+                if record_cooldown and rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                    self._mgr._record_cooldown(engine, float(info["resetsAt"]), f"{slot_key}_exhausted")
+        return out
+
     async def capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
         """Best-effort post-run remaining quota snapshot for the active engine only (never blocks or fails a job)."""
         out: dict[str, Any] = {}
@@ -478,46 +500,22 @@ class QuotaModelsManager:
                         timeout=10.0,
                     )
                     parsed = _parse_codex_quota_payload(payload)
-                    if parsed.get("ok"):
-                        for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
-                            info = parsed.get(slot_key) or {}
-                            rem = info.get("remaining")
-                            if isinstance(rem, int):
-                                out[out_key] = int(rem)
-                                if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)) and self._mgr is not None:
-                                    self._mgr._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
                 elif engine == "agy":
                     parsed = await asyncio.wait_for(self._fetch_agy_quota(timeout=12.0), timeout=22.0)
-                    if parsed.get("ok"):
-                        for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
-                            info = parsed.get(slot_key) or {}
-                            rem = info.get("remaining")
-                            if isinstance(rem, int):
-                                out[out_key] = int(rem)
-                                if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)) and self._mgr is not None:
-                                    self._mgr._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
                 elif engine == "gemini_web" and cfg.get("geminiWebEnabled", True):
                     parsed = await asyncio.wait_for(
                         self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web"),
                         timeout=14.0,
                     )
-                    if parsed.get("ok"):
-                        for slot_key, out_key in (("web5h", "web5h"), ("web7d", "web7d")):
-                            info = parsed.get(slot_key) or {}
-                            rem = info.get("remaining")
-                            if isinstance(rem, int):
-                                out[out_key] = int(rem)
                 elif engine == "gemini_web_2" and is_host_quota_enabled(cfg):
                     parsed = await asyncio.wait_for(
                         self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2"),
                         timeout=14.0,
                     )
-                    if parsed.get("ok"):
-                        for slot_key, out_key in (("web5h", "web2_5h"), ("web7d", "web2_7d")):
-                            info = parsed.get(slot_key) or {}
-                            rem = info.get("remaining")
-                            if isinstance(rem, int):
-                                out[out_key] = int(rem)
+                if parsed is not None:
+                    if not isinstance(parsed, dict):
+                        raise TypeError(f"unexpected quota payload: {type(parsed).__name__}")
+                    out = self._extract_quota_after(engine, parsed)
             except Exception as exc:
                 parsed = {"ok": False, "error": str(exc)}
 

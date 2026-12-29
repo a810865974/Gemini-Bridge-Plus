@@ -335,9 +335,6 @@ def _resolve_session_and_route(
     eng: str,
     mdl: str,
     norm_session_policy: str,
-    prompt: str,
-    target_files: list[str] | None,
-    anchors: list[dict[str, Any]] | None,
     prompt_notes: list[str],
     active_task_id: str = "",
     effort: str = "",
@@ -784,9 +781,6 @@ class _JobRunState:
             eng=self.eng,
             mdl=self.mdl,
             norm_session_policy=self.norm_session_policy,
-            prompt=prompt,
-            target_files=self.target_files,
-            anchors=anchors,
             prompt_notes=prompt_notes,
             effort=self.eff,
             readonly=self.readonly,
@@ -1476,10 +1470,7 @@ class _JobRunState:
             )
         finally:
             if "finishedAt" not in terminal:
-                try:
-                    terminal.setdefault("finishedAt", _now_iso())
-                except (Exception, asyncio.CancelledError):
-                    terminal.setdefault("finishedAt", _now_iso())
+                terminal.setdefault("finishedAt", _now_iso())
             if "finishedTs" not in terminal:
                 terminal.setdefault("finishedTs", time.time())
             terminal.setdefault("progress", f"[{self.badge}] {terminal['status']}")
@@ -1530,10 +1521,7 @@ class _JobRunState:
         self._release_reserved_slot()
         if not self.done_ev.is_set():
             if not self.job.get("finishedAt"):
-                try:
-                    self.job["finishedAt"] = _now_iso()
-                except Exception:
-                    self.job["finishedAt"] = _now_iso()
+                self.job["finishedAt"] = _now_iso()
             self.job["status"] = "interrupted"
             self.job["finishedTs"] = time.time()
             self.job["progress"] = f"[{self.badge}] interrupted"

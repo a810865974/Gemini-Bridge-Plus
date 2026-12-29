@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
+const labelsSource = readFileSync(new URL("../desktop_ui_v2/shared_labels.js", import.meta.url), "utf8");
 const uiCommonSource = readFileSync(new URL("../desktop_ui_v2/ui_common.js", import.meta.url), "utf8");
 const detailSource = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");
 const chatSource = readFileSync(new URL("../desktop_ui_v2/task_detail_chat.js", import.meta.url), "utf8");
@@ -66,7 +67,6 @@ function fixture(clock = null) {
     window: {
       location: { search: "?taskId=ops_a" },
       addEventListener() {},
-      gbLabels: { APP_NAME: "Bridge" },
       opsChat: {
         displayStepCount: (steps) => steps.length,
         deferRefresh() { mainCalls++; return false; },
@@ -75,6 +75,7 @@ function fixture(clock = null) {
       },
     },
   };
+  runInNewContext(labelsSource, { window: context.window });
   runInNewContext(uiCommonSource, context);
   runInNewContext(diffSource, context);
   runInNewContext(liveSource, context);
@@ -608,6 +609,7 @@ test("task_detail_chat renders valid user/assistant media thumbs and filters inv
 test("chat poll serializes refreshes and ignores a late response after switching tasks", async () => {
   const window = {}, timers = new Map();
   let id = 0, resolve, renders = 0;
+  runInNewContext(labelsSource, { window });
   runInNewContext(chatSource, {
     window, setTimeout: fn => { timers.set(++id, fn); return id; }, clearTimeout: key => timers.delete(key),
   });
@@ -842,6 +844,7 @@ test("chat poll backs off after 30s, keeps polling past 90s up to 285s, refreshe
   const window = {};
   const timers = new Map();
   const delays = [];
+  runInNewContext(labelsSource, { window });
   runInNewContext(chatSource, {
     window,
     performance: { now: () => clock },

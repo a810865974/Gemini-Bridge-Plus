@@ -158,11 +158,12 @@
   }
 
   function formatShortTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return "";
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return window.GBUiCommon?.fmtShortTime ? window.GBUiCommon.fmtShortTime(iso) : "";
+  }
+
+  function isNearBottom(el, threshold = 48) {
+    if (window.GBUiCommon?.isNearBottom) return window.GBUiCommon.isNearBottom(el, threshold);
+    return Boolean(el) && (Number(el.scrollHeight || 0) - Number(el.clientHeight || 0) - Number(el.scrollTop || 0)) <= threshold;
   }
 
   const pathActions = new Map([
@@ -174,6 +175,57 @@
   const absolutePath = (path) => /^(?:[A-Z]:[\\/]|\/|\\\\[^\\]+\\[^\\]+)/i.test(path)
     && !/[\r\n"'<>|…]/.test(path);
   const normalizedPath = (path) => path.replace(/\\/g, "/").replace(/\/\.\//g, "/").replace(/\/$/, "");
+  const isWindowsPath = (path) => /^(?:[A-Z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/i.test(path);
+  const pathCompareKey = (path, base = "") => {
+    let norm = normalizedPath(String(path || "").trim()).replace(/^(?:\.\/)+/, "");
+    const root = base ? normalizedPath(String(base || "").trim()) : "";
+    const win = isWindowsPath(norm) || Boolean(root && isWindowsPath(root));
+    if (root) {
+      const rootCmp = win ? root.toLowerCase() : root;
+      const normCmp = win ? norm.toLowerCase() : norm;
+      if (normCmp.startsWith(rootCmp + "/")) norm = norm.slice(root.length + 1);
+    }
+    return win ? norm.toLowerCase() : norm;
+  };
+  const buildUniqueSuffixMap = (absKeys) => {
+    const suffixMap = new Map(), seenAbs = new Set();
+    for (const rawKey of absKeys) {
+      if (!rawKey || seenAbs.has(rawKey)) continue;
+      seenAbs.add(rawKey);
+      const win = isWindowsPath(rawKey), segs = rawKey.split("/");
+      for (let i = 1; i < segs.length; i++) {
+        const suffix = segs.slice(i).join("/");
+        if (!suffix) continue;
+        const mapKey = win ? suffix.toLowerCase() : suffix, prev = suffixMap.get(mapKey);
+        if (prev === undefined) suffixMap.set(mapKey, rawKey);
+        else if (prev !== rawKey) suffixMap.set(mapKey, null);
+      }
+    }
+    return suffixMap;
+  };
+  const resolveDedupKey = (key, hasBase, suffixMap) => {
+    if (!key || hasBase || absolutePath(key) || !suffixMap.size) return key;
+    const exact = suffixMap.get(key);
+    if (exact !== undefined) return typeof exact === "string" ? exact : key;
+    const lower = suffixMap.get(key.toLowerCase());
+    return typeof lower === "string" && isWindowsPath(lower) ? lower : key;
+  };
+  const dedupPathItems = (items, base, merge) => {
+    const hasBase = Boolean(base), prepared = [], absKeys = [];
+    for (const item of items) {
+      const key = pathCompareKey(item.path, base);
+      if (!key) continue;
+      prepared.push({ item, key });
+      if (!hasBase && absolutePath(key)) absKeys.push(key);
+    }
+    const suffixMap = hasBase ? new Map() : buildUniqueSuffixMap(absKeys), byKey = new Map();
+    for (const { item, key } of prepared) {
+      const dedupKey = resolveDedupKey(key, hasBase, suffixMap), prev = byKey.get(dedupKey);
+      if (!prev) byKey.set(dedupKey, item);
+      else if (merge) merge(prev, item);
+    }
+    return { items: [...byKey.values()], suffixMap };
+  };
   function scopePaths(text) {
     const paths = text.split(/,\s+/).map((path) => path.trim());
     return paths.every((path) => absolutePath(path) && !path.includes(scopeSeparator)) ? paths : null;
@@ -540,18 +592,55 @@
     const groupExpansion = readExpansion();
     const rawExpansion = readReplyRawExpansion();
     const verifyExpansion = readVerifyFoldExpansion();
-    const diffStatusMap = new Map();
-    for (const d of (options.diffs || [])) {
-      const p = normalizedPath(d.path || d.name || "");
-      if (p) diffStatusMap.set(p, String(d.status || "").toLowerCase());
-    }
-    const lookupFileStatus = (full) => {
-      const norm = normalizedPath(full);
-      if (diffStatusMap.has(norm)) return diffStatusMap.get(norm);
-      for (const [k, v] of diffStatusMap.entries()) {
-        if (k.endsWith("/" + norm) || norm.endsWith("/" + k)) return v;
+    const diffLookupCache = new Map();
+    const getDiffStatusLookup = (base = "") => {
+      const normBase = base ? normalizedPath(base) : "";
+      const cacheKey = normBase ? (isWindowsPath(normBase) ? normBase.toLowerCase() : normBase) : "";
+      if (diffLookupCache.has(cacheKey)) return diffLookupCache.get(cacheKey);
+      const hasBase = Boolean(base), exactMap = new Map(), relLowerMap = new Map(), absKeys = [];
+      for (const d of (options.diffs || [])) {
+        const raw = String(d.path || d.name || "").trim();
+        const key = raw ? pathCompareKey(raw, base) : "";
+        if (!key) continue;
+        const st = String(d.status || "").toLowerCase();
+        exactMap.set(key, st);
+        if (!hasBase) {
+          if (absolutePath(key)) absKeys.push(key);
+          else {
+            const lk = key.toLowerCase(), prev = relLowerMap.get(lk);
+            if (prev === undefined) relLowerMap.set(lk, st);
+            else if (prev !== st) relLowerMap.set(lk, null);
+          }
+        }
       }
-      return "";
+      const suffixMap = hasBase ? new Map() : buildUniqueSuffixMap(absKeys);
+      const lookup = (full, bubbleSuffixMap = null) => {
+        const key = pathCompareKey(full, base);
+        if (!key) return "";
+        if (exactMap.has(key)) return exactMap.get(key);
+        if (!hasBase) {
+          if (!absolutePath(key)) {
+            const absKey = resolveDedupKey(key, false, suffixMap);
+            if (absKey !== key && exactMap.has(absKey)) return exactMap.get(absKey);
+          } else {
+            const win = isWindowsPath(key), segs = key.split("/");
+            let matched = "";
+            for (let i = 1; i < segs.length; i++) {
+              const suf = segs.slice(i).join("/"), lk = win ? suf.toLowerCase() : suf;
+              if (bubbleSuffixMap && bubbleSuffixMap.get(lk) !== key) continue;
+              const hit = win ? relLowerMap.get(lk) : exactMap.get(suf);
+              if (typeof hit === "string") {
+                if (matched) return "";
+                matched = hit;
+              }
+            }
+            if (matched) return matched;
+          }
+        }
+        return "";
+      };
+      diffLookupCache.set(cacheKey, lookup);
+      return lookup;
     };
     const normalizeText = (text) => String(text || "").replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
     const isDuplicatePrompt = (curPrompt, curSummary, curTs, curEngine, prev) => {
@@ -835,50 +924,33 @@
           </div>
           ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
         </div>` : "";
-      const changedFiles = (() => {
-        const raw = [
-          ...(Array.isArray(first.changedFiles) ? first.changedFiles : []),
-          ...(Array.isArray(ref.changedFiles) ? ref.changedFiles : []),
-        ];
-        const seen = new Set();
-        const out = [];
-        for (const item of raw) {
-          const p = String(item || "").trim();
-          if (!p) continue;
-          const key = normalizedPath(p);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          out.push(p);
-        }
-        return out;
-      })();
-      const liveChangedFiles = (() => {
-        if (!running || changedFiles.length) return [];
-        const raw = [
-          ...(Array.isArray(first.liveChangedFiles) ? first.liveChangedFiles : []),
-          ...(Array.isArray(ref.liveChangedFiles) ? ref.liveChangedFiles : []),
-        ];
-        const byPath = new Map();
-        for (const item of raw) {
-          const p = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
-          if (!p) continue;
-          const st = typeof item === "object" && item?.state === "editing" ? "editing" : "edited";
-          const fs = typeof item === "object" && typeof item?.fileStatus === "string" ? item.fileStatus.trim().toLowerCase() : "";
-          const key = normalizedPath(p);
-          const prev = byPath.get(key);
-          if (!prev) byPath.set(key, { path: p, state: st, fileStatus: fs });
-          else {
-            if (st === "editing") prev.state = "editing";
-            if (fs) prev.fileStatus = fs;
-          }
-        }
-        return [...byPath.values()];
-      })();
+      const fileRoot = first.projectRoot || ref.projectRoot || "";
+      const lookupFileStatus = getDiffStatusLookup(fileRoot);
+      const changedDedup = dedupPathItems(
+        [...(Array.isArray(first.changedFiles) ? first.changedFiles : []), ...(Array.isArray(ref.changedFiles) ? ref.changedFiles : [])]
+          .map((item) => ({ path: String(item || "").trim() })).filter((x) => x.path),
+        fileRoot,
+      );
+      const changedFiles = changedDedup.items.map((x) => x.path);
+      const liveDedup = (!running || changedFiles.length) ? { items: [], suffixMap: new Map() } : dedupPathItems(
+        [...(Array.isArray(first.liveChangedFiles) ? first.liveChangedFiles : []), ...(Array.isArray(ref.liveChangedFiles) ? ref.liveChangedFiles : [])]
+          .map((item) => ({
+            path: typeof item === "string" ? item.trim() : String(item?.path || "").trim(),
+            state: typeof item === "object" && item?.state === "editing" ? "editing" : "edited",
+            fileStatus: typeof item === "object" && typeof item?.fileStatus === "string" ? item.fileStatus.trim().toLowerCase() : "",
+          })).filter((x) => x.path),
+        fileRoot,
+        (prev, cur) => {
+          if (cur.state === "editing") prev.state = "editing";
+          if (cur.fileStatus) prev.fileStatus = cur.fileStatus;
+        },
+      );
+      const liveChangedFiles = liveDedup.items;
       const pencilIconHtml = '<svg class="td-file-pill-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 2.4a1.6 1.6 0 0 1 2.2 2.2L5.5 12.9l-3 .8.8-3 8.3-8.3Z"/></svg>';
       const changedFilesHtml = changedFiles.length
         ? (() => {
           const rows = changedFiles.every(absolutePath)
-            ? fileRows(changedFiles, first.projectRoot)
+            ? fileRows(changedFiles, fileRoot)
             : changedFiles.map((full) => {
               const norm = normalizedPath(full);
               const lastSlash = norm.lastIndexOf("/");
@@ -887,7 +959,7 @@
           const title = en ? `Changed files (${rows.length})` : `改动文件（${rows.length}）`;
           if (options.compactFilePills) {
             const pills = rows.map((row) => {
-              const st = lookupFileStatus(row.full);
+              const st = lookupFileStatus(row.full, changedDedup.suffixMap);
               const isAdd = st === "created" || st === "new" || st === "added";
               const isDel = st === "deleted" || st === "removed";
               const cls = isAdd ? " td-file-pill-added" : isDel ? " td-file-pill-deleted" : "";
@@ -916,7 +988,7 @@
             const title = en ? `Editing files (${rows.length})` : `正在修改（${rows.length}）`;
             const pills = rows.map((row) => {
               const isEditing = row.state === "editing";
-              const st = isEditing ? "" : (row.fileStatus || lookupFileStatus(row.full));
+              const st = isEditing ? "" : (row.fileStatus || lookupFileStatus(row.full, liveDedup.suffixMap));
               const isAdd = st === "created" || st === "new" || st === "added";
               const isDel = st === "deleted" || st === "removed";
               const cls = isEditing ? " td-file-pill-editing" : isAdd ? " td-file-pill-added" : isDel ? " td-file-pill-deleted" : "";
@@ -1640,7 +1712,7 @@
       nodes.forEach((node, i) => {
         const scroll = followScroll ? node.closest?.(".td-chat-scroll") : null;
         const follow = scroll && node.closest?.("details")?.open &&
-          scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
+          isNearBottom(scroll, 32);
         if (node.innerHTML !== matches[i][2]) node.innerHTML = matches[i][2];
         if (follow) scroll.scrollTop = scroll.scrollHeight;
       });
@@ -1671,7 +1743,7 @@
         const scrollTop = card.open ? scroll.scrollTop : Number(scroll.dataset.savedScrollTop) || 0;
         previous.set(card.dataset.turnKey, {
           open: isDetailsOpen(card), scrollTop,
-          nearBottom: card.open && scroll.scrollHeight - scroll.clientHeight - scrollTop <= 32,
+          nearBottom: card.open && isNearBottom(scroll, 32),
           live: !!card.querySelector("[data-live-reply]"),
         });
       }
@@ -1694,7 +1766,7 @@
       }
     }
     const outerTop = sameCard ? mainEl.scrollTop : 0, prevOuterHeight = sameCard ? mainEl.scrollHeight : 0;
-    const outerNearBottom = sameCard && (mainEl.scrollHeight <= mainEl.clientHeight || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48));
+    const outerNearBottom = sameCard && (mainEl.scrollHeight <= mainEl.clientHeight || isNearBottom(mainEl, 48));
     const prevFirst = sameCard && !prefersReducedMotion() ? mainEl.firstElementChild : null;
     const prevWasEmpty = Boolean(prevFirst && (prevFirst.classList?.contains?.("muted") || prevFirst.classList?.contains?.("td-empty")));
     const prevOpsList = prevFirst?.classList?.contains?.("td-ops-list") ? prevFirst : null;

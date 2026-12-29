@@ -136,6 +136,8 @@
     collabChatDialog: Object.freeze({ zh: collabChatZh, en: "Multi-model collaboration dialog" }),
   });
 
+  const CHAT_SYNC_BUSY_STATUSES = Object.freeze(["waiting", "queued", "syncing", "retrying"]);
+
   function normalizeAiTimeoutSeconds(seconds) {
     const n = Number(seconds);
     if (!Number.isFinite(n) || n <= 0) return 0;
@@ -143,9 +145,9 @@
   }
 
   window.gbLabels = Object.freeze({
-    APP_NAME, APP_SHORT_NAME, ACTION_ZH, STEP_STATUS_ZH, formatActionLabel, formatStepStatus,
+    APP_NAME, APP_SHORT_NAME, formatActionLabel, formatStepStatus,
     ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COLLAB_ROUNDS, PLUGIN_LABELS,
-    normalizeAiTimeoutSeconds,
+    CHAT_SYNC_BUSY_STATUSES, normalizeAiTimeoutSeconds,
   });
 
   if (typeof document === "undefined") return;

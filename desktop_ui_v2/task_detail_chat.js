@@ -23,10 +23,9 @@
   }
 
   function formatShortClock(iso) {
-    if (!iso) return "";
-    const dt = new Date(iso);
-    if (Number.isNaN(dt.getTime())) return "";
-    return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+    return typeof window !== "undefined" && window.GBUiCommon?.fmtShortTime
+      ? window.GBUiCommon.fmtShortTime(iso)
+      : "";
   }
 
   function renderAvatarCol(avatarHtml, iso, { esc, formatTime }) {
@@ -251,7 +250,7 @@
       const waiting = () => state.chatSyncState?.enabled && !state.chatTurns?.length &&
         state.chatSyncState?.status === "missing" && state.selectedView === "chat";
       const busy = () => state.chatSyncState?.enabled !== false &&
-        ["waiting", "queued", "syncing", "retrying"].includes(state.chatSyncState?.status);
+        window.gbLabels.CHAT_SYNC_BUSY_STATUSES.includes(state.chatSyncState?.status);
       if (!id || !chatId || !(waiting() || busy())) return stop();
       const key = `${id}:${chatId}`;
       if (active === key) return;

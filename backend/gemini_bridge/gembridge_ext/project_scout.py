@@ -13,15 +13,17 @@ from typing import Any
 import httpx
 
 from . import ai_reviewer, redactor
-from .flash_tool_client import run_tool_loop
+from .flash_tool_client import (
+    DEFAULT_IDLE_TIMEOUT_SEC,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    run_tool_loop,
+)
 from .project_scout_tools import SCOUT_TOOL_SCHEMAS, build_scout_tool_executor
 
 MAX_SCOUT_CONCURRENCY = 0
 DEFAULT_MAX_ROUNDS = 0
 DEFAULT_MAX_CALLS = 0
 DEFAULT_TIMEOUT_SEC = 0.0
-DEFAULT_IDLE_TIMEOUT_SEC = 60.0
-DEFAULT_MAX_CONTEXT_TOKENS = 900_000
 DEFAULT_WAIT_SEC = 40
 MAX_WAIT_SEC = 45
 DEFAULT_FINAL_MAX_TOKENS: int | None = None

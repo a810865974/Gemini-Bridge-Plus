@@ -651,7 +651,7 @@ def claim_batch(directory, now, wait_reason, *, fallback=30.0) -> list[dict]:
 
 
 def finish_attempt(directory, job, *, reason="", per_rid_error="", missing=None, has_more_history=None,
-                   defer_preceding=False, retry_delays=(2.0, 5.0, 12.0), now=None) -> bool:
+                   defer_preceding=False, retry_delays=turn_jobs.DEFAULT_CHAT_RETRY_DELAYS, now=None) -> bool:
     if job.get("_source") == "turn_job":
         return turn_jobs.finish_turn_job(
             directory, job, reason=reason, per_rid_error=per_rid_error, missing=missing,
@@ -684,11 +684,9 @@ def finish_attempt(directory, job, *, reason="", per_rid_error="", missing=None,
                 next_more = bool(has_more_history)
         else:
             reason = redact_text(eff_reason or "target_turn_missing", state_dir=directory)[:160]
-            if 0 < count <= len(retry_delays):
-                status, due = "retrying", now + retry_delays[count - 1]
+            status, due, reason = turn_jobs.compute_retry_outcome(count, now, retry_delays, reason)
+            if status == "retrying":
                 next_older = _row_flag(row, "load_older")
-            else:
-                status, reason = "error", f"retry_exhausted:{reason}"
         _save(conn, cid, card, status, now, target=row["target_turn_id"], reason=reason,
               count=count, due=due, manual=row["manual"], has_more=next_more, load_older=next_older,
               pending_attachments=next_pending, token=row["attempt_id"], expected=job["attempt_id"])

@@ -1,5 +1,5 @@
 from __future__ import annotations
-from .usage import _compute_agy_usage_delta, _normalize_token_usage  # noqa: F401
+from .usage import _normalize_token_usage  # noqa: F401
 from .common import *  # noqa
 from .common import (_ANSI_RE,_EFFORT_SCALE,_FINDING_LINE_RE,_fresh_system_path,_utf8_env)
 from ..path_rules import IGNORED_DIRS, REPO_MAP_EXTRA_SKIP_DIRS

@@ -62,7 +62,10 @@ def resolve_llm_timeout(cfg: dict[str, Any] | None, *, min_seconds: float | None
     return val
 
 
-def with_min_timeout(cfg: dict[str, Any], min_seconds: float) -> dict[str, Any]:
+DEFAULT_FLASH_MIN_TIMEOUT_SEC = 30.0
+
+
+def with_min_timeout(cfg: dict[str, Any], min_seconds: float = DEFAULT_FLASH_MIN_TIMEOUT_SEC) -> dict[str, Any]:
     """Preserve unlimited (0.0) timeout while enforcing a floor for positive finite timeouts."""
     resolved = resolve_llm_timeout(cfg, min_seconds=min_seconds)
     return {**cfg, "timeoutSeconds": 0.0 if resolved is None else resolved}

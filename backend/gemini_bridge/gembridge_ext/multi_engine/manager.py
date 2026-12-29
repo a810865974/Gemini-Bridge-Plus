@@ -11,7 +11,6 @@ from .agy_acp import AgyAcpClient
 from .codex_rpc import CodexRpcClient
 from .config import get_multi_engine_config
 from .gemini_web_runner import close_gemini_web_driver
-from .usage import _compute_codex_usage_delta  # noqa: F401
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
 from .digest import (

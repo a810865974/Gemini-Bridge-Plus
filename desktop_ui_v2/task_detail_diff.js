@@ -13,8 +13,9 @@
   }
 
   function statusLabel(st, t) {
-    if (st === "created" || st === "new") return t("td.statusNew");
-    if (st === "deleted") return t("td.statusDeleted");
+    const s = String(st || "modified").toLowerCase();
+    if (s === "created" || s === "new" || s === "added") return t("td.statusNew");
+    if (s === "deleted" || s === "removed") return t("td.statusDeleted");
     return t("td.statusModified");
   }
 

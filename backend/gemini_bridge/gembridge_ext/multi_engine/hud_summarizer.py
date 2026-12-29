@@ -404,24 +404,18 @@ class HudSummarizer:
         expected_model: str | None = None,
         force: bool = False,
     ) -> tuple[dict[str, Any], str]:
-        ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
-        if not ready or cfg is None or (not force and not token_config.get_token_policy(self.state)[feature]):
-            raise ValueError("HUD model feature is no longer enabled")
-        if expected_model is not None and cfg["model"] != expected_model:
-            raise ValueError("HUD model changed")
-        call_cfg = ai_reviewer.with_min_timeout(cfg, 30.0)
         is_title = feature == "hudCardTitle"
         target_key = "title" if is_title else "summary"
         last_exc: Exception | None = None
         for attempt in range(2):
             if attempt > 0:
                 await asyncio.sleep(1.0)
-                ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
-                if not ready or cfg is None or (not force and not token_config.get_token_policy(self.state)[feature]):
-                    raise ValueError("HUD model feature is no longer enabled")
-                if expected_model is not None and cfg["model"] != expected_model:
-                    raise ValueError("HUD model changed")
-                call_cfg = ai_reviewer.with_min_timeout(cfg, 30.0)
+            ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+            if not ready or cfg is None or (not force and not token_config.get_token_policy(self.state)[feature]):
+                raise ValueError("HUD model feature is no longer enabled")
+            if expected_model is not None and cfg["model"] != expected_model:
+                raise ValueError("HUD model changed")
+            call_cfg = ai_reviewer.with_min_timeout(cfg)
             try:
                 raw = await asyncio.to_thread(
                     ai_reviewer._call_llm,

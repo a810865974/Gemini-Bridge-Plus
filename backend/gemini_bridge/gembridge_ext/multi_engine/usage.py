@@ -81,14 +81,6 @@ def _usage_delta(current, previous, *, disjoint_cache, is_new_thread):
     return result
 
 
-def _compute_agy_usage_delta(current, previous):
-    return _usage_delta(current, previous, disjoint_cache=True, is_new_thread=not previous)
-
-
-def _compute_codex_usage_delta(current_total, previous_total, *, is_new_thread):
-    return _usage_delta(current_total, previous_total, disjoint_cache=False, is_new_thread=is_new_thread)
-
-
 class TurnUsage:
     """Apply the same cumulative baseline to live and terminal usage samples."""
 

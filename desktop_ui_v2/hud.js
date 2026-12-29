@@ -848,12 +848,16 @@
 
   function handleOpsWaterfallScroll(listEl) {
     if (!listEl || Date.now() < _suppressWaterfallScrollUntil) return;
-    const scrollTop = Number(listEl.scrollTop || 0);
     const clientHeight = Number(listEl.clientHeight || 0);
     const scrollHeight = Number(listEl.scrollHeight || 0);
+    const nearBottomFn = (typeof window !== "undefined" && window.GBUiCommon?.isNearBottom)
+      || (typeof GBUiCommon !== "undefined" && GBUiCommon?.isNearBottom);
+    const nearBottom = nearBottomFn
+      ? nearBottomFn(listEl, 48)
+      : (scrollHeight - clientHeight - Number(listEl.scrollTop || 0)) <= 48;
     if (
       scrollHeight > clientHeight + 8
-      && scrollHeight - scrollTop - clientHeight <= 48
+      && nearBottom
       && state.opsHasMoreChats
       && !state.opsLoadingMoreChats
     ) {

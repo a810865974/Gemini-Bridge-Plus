@@ -1,6 +1,8 @@
 const { APP_NAME, APP_SHORT_NAME, ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COLLAB_ROUNDS, PLUGIN_LABELS } = window.gbLabels;
 const { codex, agy, gemini_web: geminiWeb, gemini_web_2: geminiWeb2, copilot_web: copilotWeb } = ENGINE_META;
 const engineNames = [codex.shortName, agy.shortName].join(" / ");
+const DEFAULT_WEB_PORT = 9222;
+const DEFAULT_WEB2_PORT = 9223;
 const AUTO_SAVE_IDS = new Set([
   "me-codex-enabled", "me-codex-effort", "me-codex-auto-call",
   "me-agy-enabled", "me-agy-effort", "me-agy-auto-call",
@@ -13,7 +15,6 @@ const AUTO_SAVE_IDS = new Set([
 
 export function createEnginesPanel({ state, dispatch, dispatchBackground, getViewSignal = () => undefined, t, toast, esc, chevronSvg }) {
   const bgDispatch = dispatchBackground || dispatch;
-  let _meEnv = null;
   let _meFlashTimer = null;
   let _meModelsRequest = null;
   let _meModelsRequestForce = false;
@@ -300,9 +301,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const codexSel = document.getElementById("me-codex-model");
     const agySel = document.getElementById("me-agy-model");
 
-    if (codexSel) {
-      const saved = cfg.codexModel || "";
-      const list = Array.isArray(data.codexModels) ? data.codexModels : [];
+    function syncModelSelect(select, models, saved) {
+      if (!select) return;
+      const list = Array.isArray(models) ? models : [];
       const opts = [`<option value="">${esc(t("eng.cliDefault"))}</option>`];
       const seen = new Set([""]);
       for (const m of list) {
@@ -313,26 +314,12 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       if (saved && !seen.has(saved)) {
         opts.push(`<option value="${esc(saved)}">${esc(window.formatModelLabel({ model: saved }))}</option>`);
       }
-      codexSel.innerHTML = opts.join("");
-      codexSel.value = saved;
+      select.innerHTML = opts.join("");
+      select.value = saved;
     }
 
-    if (agySel) {
-      const saved = cfg.agyModel || "";
-      const list = Array.isArray(data.agyModels) ? data.agyModels : [];
-      const opts = [`<option value="">${esc(t("eng.cliDefault"))}</option>`];
-      const seen = new Set([""]);
-      for (const m of list) {
-        if (!m || !m.id || seen.has(m.id)) continue;
-        seen.add(m.id);
-        opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`);
-      }
-      if (saved && !seen.has(saved)) {
-        opts.push(`<option value="${esc(saved)}">${esc(window.formatModelLabel({ model: saved }))}</option>`);
-      }
-      agySel.innerHTML = opts.join("");
-      agySel.value = saved;
-    }
+    syncModelSelect(codexSel, data.codexModels, cfg.codexModel || "");
+    syncModelSelect(agySel, data.agyModels, cfg.agyModel || "");
 
     syncCodexEffortOptions(cfg.codexEffortPolicy || "auto");
     syncAgyEffortOptions(cfg.agyEffortPolicy || "auto");
@@ -376,8 +363,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     renderGeminiWebModelOptions(gwProbe?.models, cfg.geminiWebModelPolicy || "auto");
     setControlVal("me-gw-effort", cfg.geminiWebEffortPolicy, "auto");
     setControlVal("me-gw-closed-loop", cfg.geminiWebClosedLoopReview, "smart");
-    setControlVal("me-gw-port", cfg.geminiWebPort, 9222);
-    setControlVal("me-gw2-port", cfg.geminiWeb2Port, 9223);
+    setControlVal("me-gw-port", cfg.geminiWebPort, DEFAULT_WEB_PORT);
+    setControlVal("me-gw2-port", cfg.geminiWeb2Port, DEFAULT_WEB2_PORT);
     setControlVal("me-gw-chrome-path", cfg.geminiWebChromePath, "");
 
     updateMultiEngineSummaryPill();
@@ -443,7 +430,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (!res.ok || !res.data) return;
     const d = res.data;
     state.meConfig = d;
-    if (d.env) _meEnv = d.env;
     if (state.view === "plugins") populateMultiEngineModelSelects();
   }
 
@@ -457,12 +443,12 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       if (!Number.isFinite(n) || n < min || n > max) return fallback;
       return n;
     };
-    const gwPort = parseIntSafe("me-gw-port", prev.geminiWebPort ?? 9222, { min: 1024, max: 65535 });
+    const gwPort = parseIntSafe("me-gw-port", prev.geminiWebPort ?? DEFAULT_WEB_PORT, { min: 1024, max: 65535 });
     const gwPortEl = document.getElementById("me-gw-port");
     if (gwPortEl && String(gwPortEl.value).trim() !== String(gwPort)) {
       gwPortEl.value = String(gwPort);
     }
-    const gw2Port = parseIntSafe("me-gw2-port", prev.geminiWeb2Port ?? 9223, { min: 1024, max: 65535 });
+    const gw2Port = parseIntSafe("me-gw2-port", prev.geminiWeb2Port ?? DEFAULT_WEB2_PORT, { min: 1024, max: 65535 });
     const gw2PortEl = document.getElementById("me-gw2-port");
     if (gw2PortEl && String(gw2PortEl.value).trim() !== String(gw2Port)) {
       gw2PortEl.value = String(gw2Port);
@@ -531,7 +517,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const toggleBtn = is2 ? null : document.getElementById("btn-me-gw-window-toggle");
     const show2Btn = is2 ? document.getElementById("btn-me-gw2-show") : null;
     const rawState = String(info?.windowState || "closed");
-    const port = info?.port || (is2 ? (state.meConfig?.geminiWeb2Port || 9223) : (state.meConfig?.geminiWebPort || 9222));
+    const port = info?.port || (is2 ? (state.meConfig?.geminiWeb2Port || DEFAULT_WEB2_PORT) : (state.meConfig?.geminiWebPort || DEFAULT_WEB_PORT));
     const bs = (info && typeof info.browserState === "object" && info.browserState) ? info.browserState : {};
     if (!state.meGwWindowStates) state.meGwWindowStates = {};
     state.meGwWindowStates[engine] = { ...(state.meGwWindowStates[engine] || {}), ...(info || {}), windowState: rawState, port };
@@ -795,7 +781,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
                     <span class="me-engine-name">${esc(t("eng.webCollab"))}</span>
                     ${statusPill("me-status-web-collab", webCollabOn)}
-                    <span class="pill me-gw-state-pill state-closed" id="me-gw-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9222 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
+                    <span class="pill me-gw-state-pill state-closed" id="me-gw-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: DEFAULT_WEB_PORT }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
                     <button type="button" class="pill me-action-pill" id="btn-me-gw-window-toggle" data-gw-action="show" data-gb-tip="${esc(t("eng.gw.showWindowTip"))}">${esc(t("eng.gw.showWindow"))}</button>
                   </span>
                   <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleWebCollab"))}">
@@ -887,11 +873,11 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       </label>
                       <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.portTip"))}">
                         <span>${esc(t("eng.gw.cdpPortMain"))}</span>
-                        <input type="number" class="input input-sm" id="me-gw-port" min="1024" max="65535" value="9222" />
+                        <input type="number" class="input input-sm" id="me-gw-port" min="1024" max="65535" value="${DEFAULT_WEB_PORT}" />
                       </label>
                       <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.port2Tip"))}">
                         <span>${esc(t("eng.gw.cdpPortHost"))}</span>
-                        <input type="number" class="input input-sm" id="me-gw2-port" min="1024" max="65535" value="9223" />
+                        <input type="number" class="input input-sm" id="me-gw2-port" min="1024" max="65535" value="${DEFAULT_WEB2_PORT}" />
                       </label>
                       <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.chromePathTip"))}">
                         <span>${esc(t("eng.gw.chromePath"))}</span>
@@ -910,7 +896,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
                     <span class="me-engine-name" data-gb-tip="${esc(t("eng.gw.hostChannelTip"))}">${esc(t("eng.gw.hostChannelTitle"))}</span>
                     ${statusPill("me-status-gw2", cfg.geminiWeb2Enabled === true)}
-                    <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
+                    <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: DEFAULT_WEB2_PORT }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
                     <button type="button" class="pill me-action-pill" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.showLoginTip"))}">${esc(t("eng.gw.showWindow"))}</button>
                   </span>
                   <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: t("eng.gw.hostChannelTitle") }))}">

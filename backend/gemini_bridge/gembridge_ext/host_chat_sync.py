@@ -25,10 +25,11 @@ from .chat_transcripts import (
 )
 from .gemini_web.cdp_client import CdpSession, close_tab, create_tab, list_targets
 from .host_chat_media import materialize_canvas_files, materialize_turn_media
+from .multi_engine.common import DEFAULT_GEMINI_WEB2_PORT
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_HOST_PORT = 9223
+_DEFAULT_HOST_PORT = DEFAULT_GEMINI_WEB2_PORT
 _HARD_TIMEOUT_SEC = 65.0
 _SUMMARY_LOCK = threading.Lock()
 _SUMMARY_QUEUE: deque[tuple[Path, list[int]]] = deque(maxlen=32)

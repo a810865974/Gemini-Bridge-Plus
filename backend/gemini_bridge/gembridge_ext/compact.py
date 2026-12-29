@@ -465,7 +465,6 @@ def _compact_generic(lines: list[str], exit_code: int, max_chars: int) -> str:
 
 
 _FLASH_DISTILL_MAX_INPUT_CHARS = 14000
-_FLASH_DISTILL_MIN_TIMEOUT_SEC = 30.0
 _FLASH_SIGNAL_RE = re.compile(
     r"(error|exception|failed|traceback|assertion|fatal|denied|refused|cannot|invalid|panic|segfault)",
     re.I,
@@ -584,7 +583,7 @@ def _distill_failure_with_flash(
     if not ready or cfg is None:
         return None, f"unverified:{reason}"
 
-    call_cfg = ai_reviewer.with_min_timeout(cfg, _FLASH_DISTILL_MIN_TIMEOUT_SEC)
+    call_cfg = ai_reviewer.with_min_timeout(cfg)
     window = _build_flash_log_window(lines)
     system_prompt = (
         "You distill failed CLI/test logs into strict extractive JSON. "

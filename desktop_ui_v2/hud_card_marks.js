@@ -551,7 +551,6 @@ window.GeminiBridgeHud.createCardMarks = function createCardMarks({
   }
 
   return {
-    NOTE_HOVER_DELAY_MS,
     bindEvents,
     toggleStar,
     openNoteModal,
@@ -559,6 +558,5 @@ window.GeminiBridgeHud.createCardMarks = function createCardMarks({
     isNoteModalOpen,
     hideNotePreview,
     getNoteMenuLabel,
-    positionNotePopover,
   };
 };

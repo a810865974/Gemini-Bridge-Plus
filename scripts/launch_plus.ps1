@@ -3,7 +3,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $env:GEMINI_BRIDGE_STATE_DIR = Join-Path $env:LOCALAPPDATA "GeminiBridgePlusState"
 $env:PYTHONPATH = Join-Path $repoRoot "backend"
 
-$venvScripts = Join-Path $env:LOCALAPPDATA "GeminiBridge\install\venv\Scripts"
+$installDir = if ($env:GEMINI_BRIDGE_INSTALL_DIR) { $env:GEMINI_BRIDGE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "GeminiBridge\install" }
+$venvScripts = Join-Path $installDir "venv\Scripts"
 $pythonw = Join-Path $venvScripts "pythonw.exe"
 $python = Join-Path $venvScripts "python.exe"
 

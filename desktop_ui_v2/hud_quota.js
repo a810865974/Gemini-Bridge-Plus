@@ -1,7 +1,7 @@
 "use strict";
 
 window.GeminiBridgeHud = window.GeminiBridgeHud || {};
-window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) {
+window.GeminiBridgeHud.createQuota = function createQuota({ dispatch } = {}) {
   let _pluginEnabled = true;
   let _hudNewModelsCache = [];
   let _hudNewModelsSeenSent = false;

@@ -19,6 +19,12 @@ from . import ai_reviewer, redactor, visual_inspector
 from .gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError, CdpSession, list_targets
 from .multi_engine.config import get_multi_engine_config
 from .text_question_filter import filter_text_by_question
+from .visual_download import (
+    DEFAULT_VISUAL_DOWNLOAD_TTL,
+    DEFAULT_VISUAL_MAX_USES,
+    persist_visual_download,
+    prepare_visual_cache,
+)
 
 _BLOCKED_SCHEMES = frozenset({"chrome", "chrome-extension", "edge", "about", "devtools", "file", "view-source"})
 _BLOCKED_HOST_SUFFIXES = (
@@ -192,24 +198,20 @@ def _persist_visual_preview(
     issuer: str,
     create_download_ticket: Callable[..., str],
 ) -> dict[str, Any]:
-    if callable(cleanup_fn):
-        cleanup_fn(cache_dir)
-    cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out_file = cache_dir / f"tab-{clean_id[:8]}-{uuid.uuid4().hex[:8]}.jpg"
-    if callable(write_bytes_fn):
-        write_bytes_fn(out_file, jpeg_bytes, False)
-    else:
-        out_file.write_bytes(jpeg_bytes)
-    try:
-        ticket = create_download_ticket(str(out_file), 900, max_uses=3)
-        actual_uses = 3
-    except TypeError:
-        ticket = create_download_ticket(str(out_file), 900)
-        actual_uses = 1
+    prepare_visual_cache(cache_dir, cleanup_fn=cleanup_fn)
+    _, ticket, actual_uses = persist_visual_download(
+        cache_dir,
+        f"tab-{clean_id[:8]}-{uuid.uuid4().hex[:8]}.jpg",
+        jpeg_bytes,
+        create_download_ticket=create_download_ticket,
+        ttl=DEFAULT_VISUAL_DOWNLOAD_TTL,
+        max_uses=DEFAULT_VISUAL_MAX_USES,
+        write_bytes_fn=write_bytes_fn,
+    )
     dl_url = f"{issuer}/download/{ticket}"
     return {
         "download_url": dl_url,
-        "expires_in_seconds": 900,
+        "expires_in_seconds": DEFAULT_VISUAL_DOWNLOAD_TTL,
         "max_uses": actual_uses,
         "example_curl": f"curl -fsSL -o tab_shot.jpg {shlex.quote(dl_url)}",
     }

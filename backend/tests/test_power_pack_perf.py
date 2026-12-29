@@ -162,14 +162,12 @@ class TestPowerPackPerf(unittest.TestCase):
                 return idx.get_or_read(path, limit, counting_reader)
 
             m1 = _expand_adaptive_grep_context(
-                root,
                 [{"path": "app.py", "line": 4, "text": "line_4 = 4"}],
                 line_len=240,
                 resolve_candidate=lambda rel: root / rel,
                 cached_read=cached_read,
             )
             m2 = _expand_adaptive_grep_context(
-                root,
                 [{"path": "app.py", "line": 15, "text": "line_15 = 15"}],
                 line_len=240,
                 resolve_candidate=lambda rel: root / rel,

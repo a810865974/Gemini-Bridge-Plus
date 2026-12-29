@@ -51,6 +51,19 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function fmtShortTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function isNearBottom(el, threshold = 48) {
+    if (!el) return false;
+    return (Number(el.scrollHeight || 0) - Number(el.clientHeight || 0) - Number(el.scrollTop || 0)) <= threshold;
+  }
+
   function fmtTok(n) {
     const v = Number(n || 0);
     if (!Number.isFinite(v) || v <= 0) return "0";
@@ -280,6 +293,8 @@
     copyText,
     fmtTime,
     fmtFullTime,
+    fmtShortTime,
+    isNearBottom,
     fmtTok,
     fmtTokDetail,
     fmtQuota,

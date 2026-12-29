@@ -35,7 +35,12 @@ from ..gemini_web.chat_pruner import (
     prune_old_owned_chats,
     record_owned_chat,
 )
-from .common import DEFAULT_TURN_TIMEOUT_SEC, GEMINI_WEB_ENGINES
+from .common import (
+    DEFAULT_GEMINI_WEB2_PORT,
+    DEFAULT_GEMINI_WEB2_PROFILE_DIR,
+    DEFAULT_TURN_TIMEOUT_SEC,
+    GEMINI_WEB_ENGINES,
+)
 from .config import _sanitize_config
 
 logger = logging.getLogger(__name__)
@@ -177,7 +182,7 @@ def _pool_config_from_settings(
     )
     if eng == "gemini_web_2":
         custom_dir = str(settings.get("geminiWeb2ProfileDir") or "").strip()
-        config.profile_dir = Path(custom_dir) if custom_dir else (Path.home() / ".gemini-web-profile-2")
+        config.profile_dir = Path(custom_dir) if custom_dir else (Path.home() / DEFAULT_GEMINI_WEB2_PROFILE_DIR)
     elif settings["geminiWebProfileDir"]:
         config.profile_dir = Path(settings["geminiWebProfileDir"])
     return config
@@ -303,8 +308,8 @@ async def get_gemini_web_driver(
 ) -> GeminiWebDriver:
     eng = _norm_web_engine(engine)
     default_cfg = ChromePoolConfig(
-        port=9223 if eng == "gemini_web_2" else DEFAULT_CDP_PORT,
-        profile_dir=(Path.home() / ".gemini-web-profile-2") if eng == "gemini_web_2" else ChromePoolConfig().profile_dir,
+        port=DEFAULT_GEMINI_WEB2_PORT if eng == "gemini_web_2" else DEFAULT_CDP_PORT,
+        profile_dir=(Path.home() / DEFAULT_GEMINI_WEB2_PROFILE_DIR) if eng == "gemini_web_2" else ChromePoolConfig().profile_dir,
     )
     target_port = config.port if config is not None else default_cfg.port
     while True:
@@ -424,11 +429,7 @@ async def _probe_existing_tab(port, tabs, *, engine: str = "gemini_web"):
         raise RuntimeError("没有空闲的 Gemini 标签页")
     finally:
         with _FALLBACK_PROBE_COND:
-            rem = _FALLBACK_PROBES.get(port, 1) - 1
-            if rem <= 0:
-                _FALLBACK_PROBES.pop(port, None)
-            else:
-                _FALLBACK_PROBES[port] = rem
+            _FALLBACK_PROBES.pop(port, None)
             _FALLBACK_PROBE_COND.notify_all()
 
 
@@ -480,7 +481,7 @@ async def get_gemini_web_status(
 ) -> dict[str, Any]:
     eng = _norm_web_engine(engine)
     if port is None:
-        port = 9223 if eng == "gemini_web_2" else DEFAULT_CDP_PORT
+        port = DEFAULT_GEMINI_WEB2_PORT if eng == "gemini_web_2" else DEFAULT_CDP_PORT
     label = _web_label(eng)
     t0 = time.monotonic()
     custom_exe = str(chrome_path or "").strip()
@@ -752,8 +753,8 @@ async def run_gemini_web_consult(
     _emit(on_event, time.monotonic())
 
     tab_id = None if force_new_chat else (str(conversation_id or "").strip() or None)
-    new_chat = tab_id is None
-    resolved_target_url = _resolve_target_chat_url(target_url, conversation_id, new_chat)
+    resolved_target_url = _resolve_target_chat_url(target_url, conversation_id, force_new_chat)
+    new_chat = force_new_chat or (tab_id is None and not resolved_target_url)
     strict_model = explicit_model.lower() not in ("", "auto", "web_auto")
     ask_kwargs: dict[str, Any] = {
         "model": route["model"], "thinking_level": level, "complexity": route["complexity"],

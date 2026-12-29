@@ -6,7 +6,6 @@ through ``ctypes``. Zero external packages, zero subprocesses, zero console flas
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import sys
@@ -181,15 +180,6 @@ def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 20, max_widt
     if max_len > 0 and len(s) > max_len:
         s = s[: max_len - 1].rstrip("，。、 ·-:") + "…"
     return s
-
-
-def compute_turn_id(chat_id: str | None, raw_prompt: str | None) -> str:
-    """Deprecated: legacy prompt-hash turn fingerprint kept only for legacy unit-test compatibility (no production callers)."""
-    p = clean_turn_prompt(raw_prompt, max_len=240)
-    if not p:
-        return ""
-    c = str(chat_id or "").strip()
-    return hashlib.sha1(f"{c}\n{p}".encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def reset_turn_epoch_state() -> None:

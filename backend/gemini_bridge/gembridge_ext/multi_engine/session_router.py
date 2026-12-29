@@ -69,8 +69,7 @@ def build_handoff_block(
     return "\n".join(lines)
 
 
-def _format_rotation_note(action: str, reasons: list[str], prev_sess: dict[str, Any]) -> str:
-    del reasons, prev_sess
+def _format_rotation_note(action: str) -> str:
     if action == "fresh_clean":
         return "已按 session_policy=fresh_clean 轮换为全新空会话。"
     return "已按 session_policy=fresh_with_handoff 轮换新会话并注入上轮交接摘要。"
@@ -111,7 +110,7 @@ def decide_session_route(
             effective_conv_id="",
             rotated_from=cid,
             reasons=reasons,
-            note=_format_rotation_note("fresh_clean", reasons, prev_sess),
+            note=_format_rotation_note("fresh_clean"),
         )
 
     if norm_policy == "fresh_with_handoff":
@@ -126,7 +125,7 @@ def decide_session_route(
                 reasons=reasons,
             ),
             reasons=reasons,
-            note=_format_rotation_note("fresh_with_handoff", reasons, prev_sess),
+            note=_format_rotation_note("fresh_with_handoff"),
         )
 
     # policy == "auto": zero auto-rotation; always resume when conv_id + prev_sess exist.

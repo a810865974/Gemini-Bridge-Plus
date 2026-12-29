@@ -224,9 +224,7 @@ class ProgressLeaseWatchdog:
         path: str,
         *,
         content_hash: str | None = None,
-        now: float | None = None,
     ) -> TripDecision:
-        del now
         if self.tripped_decision is not None:
             return self.tripped_decision
         rel = _norm_rel(path)
@@ -395,12 +393,10 @@ class ProgressLeaseWatchdog:
         self,
         input_tokens: int,
         *,
-        cached_input_tokens: int = 0,
-        readonly: bool = False,
         now: float | None = None,
     ) -> None:
         """Telemetry-only token usage tracker (never trips mid-task)."""
-        del cached_input_tokens, readonly, now
+        del now
         inp = int(input_tokens or 0)
         if inp > 0:
             self.last_input_tokens = max(self.last_input_tokens, inp)

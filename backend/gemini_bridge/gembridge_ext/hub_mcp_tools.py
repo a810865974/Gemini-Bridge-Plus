@@ -34,6 +34,12 @@ from .multi_engine import get_multi_engine_manager
 from .multi_engine.common import DEFAULT_SYNC_GRACE_SEC, ENGINE_LABELS
 from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore
+from .visual_download import (
+    DEFAULT_VISUAL_DOWNLOAD_TTL,
+    DEFAULT_VISUAL_MAX_USES,
+    persist_visual_download,
+    prepare_visual_cache,
+)
 from .visual_inspector import inspect_visual_impl
 from .workspace_memory import WorkspaceMemoryStore
 
@@ -481,7 +487,7 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
     ctx.register_tools(GIT_SHIP_ACTIONS, _resolve_git_ship_scope)
 
 
-_PDF_VISUAL_DOWNLOAD_TTL = 900
+_PDF_VISUAL_DOWNLOAD_TTL = DEFAULT_VISUAL_DOWNLOAD_TTL
 _PDF_VISUAL_CACHE_MAX_FILES = 64
 
 
@@ -719,21 +725,18 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
             writer = getattr(ctx, "write_bytes", None)
 
             def _persist_visual_pages() -> list[dict[str, Any]]:
-                _cleanup_pdf_visual_cache(pdf_visual_dir)
-                pdf_visual_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                prepare_visual_cache(pdf_visual_dir, cleanup_fn=_cleanup_pdf_visual_cache)
                 items: list[dict[str, Any]] = []
                 for img in collected_images:
-                    target = pdf_visual_dir / f"pdf-p{img['page']}-{uuid.uuid4().hex[:12]}.jpg"
-                    if callable(writer):
-                        writer(target, img["data"], False)
-                    else:
-                        target.write_bytes(img["data"])
-                    try:
-                        ticket = create_ticket(str(target), _PDF_VISUAL_DOWNLOAD_TTL, max_uses=3)
-                        actual_max_uses = 3
-                    except TypeError:
-                        ticket = create_ticket(str(target), _PDF_VISUAL_DOWNLOAD_TTL)
-                        actual_max_uses = 1
+                    _, ticket, actual_max_uses = persist_visual_download(
+                        pdf_visual_dir,
+                        f"pdf-p{img['page']}-{uuid.uuid4().hex[:12]}.jpg",
+                        img["data"],
+                        create_download_ticket=create_ticket,
+                        ttl=_PDF_VISUAL_DOWNLOAD_TTL,
+                        max_uses=DEFAULT_VISUAL_MAX_USES,
+                        write_bytes_fn=writer,
+                    )
                     url = f"{issuer}/download/{ticket}"
                     items.append({
                         "page": img["page"],

@@ -21,8 +21,6 @@ import threading
 from typing import Any
 
 from .doc_parser import (
-    MAX_DOC_BYTES as MAX_DOC_BYTES,
-    SUPPORTED_DOC_EXTS as SUPPORTED_DOC_EXTS,
     OcrBudget as OcrBudget,
     parse_doc_impl as parse_doc_impl,
 )
@@ -840,7 +838,6 @@ def _locate_approx_symbol(text: str, symbol: str) -> list[tuple[int, int, str]]:
 
 
 def _expand_adaptive_grep_context(
-    base: Path,
     matches: list[dict[str, Any]],
     *,
     line_len: int,
@@ -1498,10 +1495,7 @@ def project_inspect_impl(
                         blocked_roots=blocked_roots, resolve_candidate=resolve_candidate,
                     )
                 if auto_context and not err and matches:
-                    matches = _expand_adaptive_grep_context(
-                        base, matches, line_len=line_len, resolve_candidate=resolve_candidate,
-                        cached_read=_cached_read,
-                    )
+                    matches = _expand_adaptive_grep_context(matches, line_len=line_len, resolve_candidate=resolve_candidate, cached_read=_cached_read)
                 return matches, reason, err
             except (re.error, OSError, ValueError, RecursionError) as exc:
                 return [], None, str(exc)
@@ -1539,10 +1533,7 @@ def project_inspect_impl(
         if batched_rows is not None and auto_context:
             batched_rows = [
                 (
-                    _expand_adaptive_grep_context(
-                        base, m, line_len=line_len, resolve_candidate=resolve_candidate,
-                        cached_read=_cached_read,
-                    ) if (not err and m) else m,
+                    _expand_adaptive_grep_context(m, line_len=line_len, resolve_candidate=resolve_candidate, cached_read=_cached_read) if (not err and m) else m,
                     reason,
                     err,
                 )

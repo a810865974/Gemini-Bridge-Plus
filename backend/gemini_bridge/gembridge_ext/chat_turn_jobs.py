@@ -12,6 +12,25 @@ from .chat_dom_identity import normalize_rid
 from .redactor import redact_text
 
 TURN_LEASE_SECONDS = 90.0
+DEFAULT_CHAT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 12.0)
+
+
+def compute_retry_outcome(
+    count: int,
+    now: float,
+    retry_delays: tuple[float, ...],
+    reason: str,
+) -> tuple[str, float, str]:
+    """Compute (status, next_attempt_at, final_reason) from attempt count and retry delays."""
+    if 0 < count <= len(retry_delays):
+        return "retrying", now + retry_delays[count - 1], reason
+    return "error", 0.0, f"retry_exhausted:{reason}"
+
+
+def _card_sync_table_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_sync' LIMIT 1"
+    ).fetchone() is not None
 
 TURN_JOBS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS turn_sync_jobs (
@@ -164,9 +183,7 @@ def _collect_late_bind_barriers(
         norm = normalize_job_rid(row["rid"], chat_id=chat_id)
         if norm and norm != exclude_rid:
             barriers.add(norm)
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_sync' LIMIT 1"
-    ).fetchone():
+    if _card_sync_table_exists(conn):
         for row in conn.execute(
             "SELECT target_turn_id FROM card_sync WHERE chat_id=? AND card_id LIKE 'ops_%' "
             "AND target_turn_id!=''",
@@ -281,9 +298,7 @@ def _clear_stale_card_attach_conflict(
     norm_new = normalize_job_rid(new_rid, chat_id=chat_id)
     if not chat_id or not clean_card or not norm_new:
         return
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_sync' LIMIT 1"
-    ).fetchone():
+    if not _card_sync_table_exists(conn):
         return
     row = conn.execute(
         "SELECT status, reason, target_turn_id, updated_ts FROM card_sync WHERE chat_id=? AND card_id=? LIMIT 1",
@@ -562,7 +577,7 @@ def finish_turn_job(
     missing: str | None = None,
     has_more_history: bool | None = None,
     defer_preceding: bool = False,
-    retry_delays: tuple[float, ...] = (2.0, 5.0, 12.0),
+    retry_delays: tuple[float, ...] = DEFAULT_CHAT_RETRY_DELAYS,
     now: float | None = None,
 ) -> bool:
     """Finalize a leased (chat_id, rid) attempt guarded by attempt_id."""
@@ -601,10 +616,7 @@ def finish_turn_job(
         else:
             fallback_why = "card_attach_conflict" if (not eff_reason and is_recorded) else "target_turn_missing"
             final_reason = redact_text(eff_reason or fallback_why, state_dir=directory)[:160]
-            if 0 < count <= len(retry_delays):
-                status, due = "retrying", stamp + retry_delays[count - 1]
-            else:
-                status, final_reason = "error", f"retry_exhausted:{final_reason}"
+            status, due, final_reason = compute_retry_outcome(count, stamp, retry_delays, final_reason)
         _save_job(
             conn, cid, rid, status, stamp,
             card_id=latest_card_id, reason=final_reason, count=count, due=due,

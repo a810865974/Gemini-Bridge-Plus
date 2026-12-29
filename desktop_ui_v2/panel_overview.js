@@ -430,7 +430,6 @@ export function createOverviewPanel({
 
   return {
     renderOverview,
-    readServiceForm,
     renderCliCheck,
     loadCliCheck,
     bindEvents,

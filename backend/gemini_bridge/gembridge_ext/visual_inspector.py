@@ -17,6 +17,12 @@ from typing import Any, Callable
 import uuid
 
 from . import ai_reviewer, flash_tool_client
+from .visual_download import (
+    DEFAULT_VISUAL_DOWNLOAD_TTL,
+    DEFAULT_VISUAL_MAX_USES,
+    persist_visual_download,
+    prepare_visual_cache,
+)
 
 _SUPPORTED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
 _VISUAL_MAX_DIM = 3840
@@ -27,8 +33,8 @@ _VISUAL_DEFAULT_FULL_DPI = 150
 _VISUAL_DEFAULT_CROP_DPI = 300
 _VISUAL_MIN_DPI = 72
 _VISUAL_MAX_DPI = 400
-_VISUAL_DOWNLOAD_TTL = 900
-_VISUAL_MAX_USES = 3
+_VISUAL_DOWNLOAD_TTL = DEFAULT_VISUAL_DOWNLOAD_TTL
+_VISUAL_MAX_USES = DEFAULT_VISUAL_MAX_USES
 
 _SYSTEM_PROMPT = (
     "You are a precise technical visual inspector. "
@@ -353,21 +359,17 @@ def inspect_visual_impl(
 
     if cache_dir is not None and issuer and callable(create_download_ticket):
         try:
-            if callable(cleanup_fn):
-                cleanup_fn(cache_dir)
-            cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            prepare_visual_cache(cache_dir, cleanup_fn=cleanup_fn)
             tag = f"p{render_meta['page']}" if render_meta["page"] is not None else "img"
-            out_file = cache_dir / f"visual-{tag}-{uuid.uuid4().hex[:12]}.jpg"
-            if callable(write_bytes_fn):
-                write_bytes_fn(out_file, jpeg_bytes, False)
-            else:
-                out_file.write_bytes(jpeg_bytes)
-            try:
-                ticket = create_download_ticket(str(out_file), _VISUAL_DOWNLOAD_TTL, max_uses=_VISUAL_MAX_USES)
-                actual_uses = _VISUAL_MAX_USES
-            except TypeError:
-                ticket = create_download_ticket(str(out_file), _VISUAL_DOWNLOAD_TTL)
-                actual_uses = 1
+            _, ticket, actual_uses = persist_visual_download(
+                cache_dir,
+                f"visual-{tag}-{uuid.uuid4().hex[:12]}.jpg",
+                jpeg_bytes,
+                create_download_ticket=create_download_ticket,
+                ttl=_VISUAL_DOWNLOAD_TTL,
+                max_uses=_VISUAL_MAX_USES,
+                write_bytes_fn=write_bytes_fn,
+            )
             url = f"{issuer}/download/{ticket}"
             result.update({
                 "download_url": url,

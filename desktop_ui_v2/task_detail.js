@@ -853,7 +853,7 @@
           chatTitle: state.card.chatTitleFull || state.card.chatTitle || "",
           canCatchUp: Boolean(!state.card?.isActive && state.chatSyncState?.enabled !== false && state.chatSyncState?.canCatchUp),
           hasMoreHistory: Boolean(!state.card?.isActive && state.chatSyncState?.enabled !== false && state.chatSyncState?.hasMoreHistory),
-          syncing: ["waiting", "queued", "syncing", "retrying"].includes(state.chatSyncState?.status), partial: state.chatSyncState?.status === "partial",
+          syncing: window.gbLabels.CHAT_SYNC_BUSY_STATUSES.includes(state.chatSyncState?.status), partial: state.chatSyncState?.status === "partial",
         })
         : `<div class="td-empty">${esc(t("td.chatEmpty"))}</div>`;
       window.opsChat.replaceCard(mainEl, chatTaskId, html, { skipUnchanged: true });
@@ -1283,7 +1283,7 @@
     const prevScrollHeight = keepSelection ? mainEl.scrollHeight : 0;
     const wasNearBottom = keepSelection && state.selectedView === "overview" && (
       mainEl.scrollHeight <= mainEl.clientHeight
-      || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48)
+      || window.GBUiCommon.isNearBottom(mainEl, 48)
     );
     renderAll();
     if (prevScroll !== undefined) {
@@ -1342,7 +1342,7 @@
   async function requestChatAction(action) {
     const cid = state.card?.chatId, id = state.taskId, st = state.chatSyncState;
     const enabled = st?.enabled !== false;
-    const busy = ["waiting", "queued", "syncing", "retrying"].includes(st?.status);
+    const busy = window.gbLabels.CHAT_SYNC_BUSY_STATUSES.includes(st?.status);
     const ok = enabled && !busy && (action === "loadOlder" ? Boolean(st?.hasMoreHistory) : Boolean(st?.canCatchUp));
     if (!id || !cid || state.card?.isActive || !ok) return;
     if (catchUpRequest?.id === id && catchUpRequest.cid === cid) return;

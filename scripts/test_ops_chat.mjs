@@ -1644,8 +1644,11 @@ test("HUD per-chat pagination loads more chats on button/bottom-scroll without d
   };
   let pollCalls = 0;
   let renderCalls = 0;
+  const uiCtx = { window: {} };
+  runInNewContext(uiCommonSource, uiCtx);
   const ctx = {
     state,
+    GBUiCommon: uiCtx.window.GBUiCommon,
     _hudStateEpoch: 0,
     renderOpsGroups() { renderCalls++; },
     pollLoop: async () => {
@@ -2160,4 +2163,81 @@ test("running bubble liveChangedFiles uses pencil icon for editing, normal/added
   assert.match(html, /<button type="button" class="td-file-pill td-file-pill-added" data-jump-file="src\/created\.py"[^>]*><span>\+ created\.py<\/span><\/button>/);
   assert.match(html, /<button type="button" class="td-file-pill td-file-pill-deleted" data-jump-file="src\/deleted\.py"[^>]*><span>- deleted\.py<\/span><\/button>/);
   assert.match(html, /<button type="button" class="td-file-pill" data-jump-file="src\/mod\.py"[^>]*><span>mod\.py<\/span><\/button>/);
+});
+
+test("changedFiles and liveChangedFiles deduplicate mixed relative and absolute paths", () => {
+  const window = { localStorage: { getItem: () => null, setItem() {} } };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const opts = {
+    unifiedStream: true, compactFilePills: true, lang: "zh-CN", esc: escapeHtml,
+    formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
+  };
+  const doneHtml = window.opsChat.render([{
+    id: "st_dedup_done", action: "agent_delegate", engine: "gemini_web", jobId: "me_dedup_1", status: "completed",
+    projectRoot: "E:\\job\\Gemini-Bridge-Plus",
+    changedFiles: ["backend/A.py", "desktop_ui_v2/ops_chat.js", "index.js", "D:\\other\\backend\\a.py"],
+    jobRef: {
+      jobId: "me_dedup_1", engine: "gemini_web", status: "completed",
+      changedFiles: ["E:\\job\\Gemini-Bridge-Plus\\backend\\a.py", "e:/job/Gemini-Bridge-Plus/desktop_ui_v2/ops_chat.js"],
+    },
+  }], {
+    ...opts,
+    diffs: [
+      { path: "E:/job/Gemini-Bridge-Plus/backend/a.py", status: "created" },
+      { path: "e:\\job\\Gemini-Bridge-Plus\\desktop_ui_v2\\ops_chat.js", status: "deleted" },
+      { path: "packages/a/index.js", status: "created" },
+    ],
+  }).entriesHtml;
+  assert.match(doneHtml, /改动文件（4）/);
+  assert.match(doneHtml, /class="td-file-pill td-file-pill-added" data-jump-file="backend\/A\.py"[^>]*>\+ A\.py<\/button>/);
+  assert.match(doneHtml, /class="td-file-pill td-file-pill-deleted" data-jump-file="desktop_ui_v2\/ops_chat\.js"[^>]*>- ops_chat\.js<\/button>/);
+  assert.match(doneHtml, /class="td-file-pill" data-jump-file="index\.js"[^>]*>index\.js<\/button>/);
+  assert.match(doneHtml, /class="td-file-pill" data-jump-file="D:\\other\\backend\\a\.py"[^>]*>a\.py<\/button>/);
+
+  for (const list of [["a.py", "E:/one/a.py", "E:/two/a.py"], ["E:/one/a.py", "E:/two/a.py", "a.py"]]) {
+    const ambHtml = window.opsChat.render([{
+      id: "st_dedup_amb", action: "agent_delegate", engine: "gemini_web", jobId: "me_dedup_amb", status: "completed",
+      changedFiles: list,
+    }], opts).entriesHtml;
+    assert.match(ambHtml, /改动文件（3）/);
+  }
+
+  const liveHtml = window.opsChat.render([{
+    id: "st_dedup_live", action: "agent_delegate", engine: "gemini_web", jobId: "me_dedup_2", status: "running",
+    liveChangedFiles: [{ path: "backend/a.py", state: "edited" }, { path: "backend/b.py", state: "edited" }],
+    jobRef: {
+      jobId: "me_dedup_2", engine: "gemini_web", status: "running",
+      liveChangedFiles: [
+        { path: "E:\\job\\Gemini-Bridge-Plus\\backend\\a.py", state: "editing", fileStatus: "created" },
+        { path: "E:\\job\\Gemini-Bridge-Plus\\backend\\b.py", state: "edited", fileStatus: "deleted" },
+      ],
+    },
+  }], opts).entriesHtml;
+  assert.match(liveHtml, /正在修改（2）/);
+  assert.match(liveHtml, /td-file-pill-editing/);
+  assert.match(liveHtml, /td-file-pill-deleted" data-jump-file="backend\/b\.py"/);
+
+  const uncHtml = window.opsChat.render([{
+    id: "st_dedup_unc", action: "agent_delegate", engine: "gemini_web", jobId: "me_dedup_unc", status: "completed",
+    projectRoot: "\\\\Server\\Share\\Repo",
+    changedFiles: ["src/A.py", "\\\\server\\share\\repo\\src\\a.py"],
+  }], opts).entriesHtml;
+  assert.match(uncHtml, /改动文件（1）/);
+
+  const noRootRevHtml = window.opsChat.render([{
+    id: "st_dedup_rev", action: "agent_delegate", engine: "gemini_web", jobId: "me_dedup_rev", status: "completed",
+    changedFiles: ["E:/one/a.py", "E:/two/a.py", "E:/repo/src/b.py", "E:/repo/src/c.py"],
+  }], {
+    ...opts,
+    diffs: [
+      { path: "a.py", status: "created" },
+      { path: "src/B.py", status: "created" },
+      { path: "src/C.py", status: "created" },
+      { path: "src/c.py", status: "deleted" },
+    ],
+  }).entriesHtml;
+  assert.match(noRootRevHtml, /class="td-file-pill" data-jump-file="E:\/one\/a\.py"/);
+  assert.match(noRootRevHtml, /class="td-file-pill" data-jump-file="E:\/two\/a\.py"/);
+  assert.match(noRootRevHtml, /class="td-file-pill td-file-pill-added" data-jump-file="E:\/repo\/src\/b\.py"/);
+  assert.match(noRootRevHtml, /class="td-file-pill" data-jump-file="E:\/repo\/src\/c\.py"/);
 });

@@ -28,6 +28,9 @@
       "td.diffCurrent": "当前磁盘",
       "td.diffNoText": "无文本差异",
       "td.diffTruncated": "文件较大，Diff 已截断显示。",
+      "td.statusNew": "新增",
+      "td.statusDeleted": "已删除",
+      "td.statusModified": "已修改",
     },
     en: {
       "td.diffEmpty": "No text diff",
@@ -37,21 +40,16 @@
       "td.diffCurrent": "Current Disk",
       "td.diffNoText": "No text diff",
       "td.diffTruncated": "Diff truncated for large file.",
+      "td.statusNew": "Created",
+      "td.statusDeleted": "Deleted",
+      "td.statusModified": "Modified",
     },
   };
 
   const tDiff = window.GBUiCommon.createTranslator(AV_DIFF_I18N, () => state.lang);
 
   function statusFileLabel(st) {
-    const s = String(st || "modified").toLowerCase();
-    if (state.lang === "en") {
-      if (s === "created" || s === "new" || s === "added") return "Created";
-      if (s === "deleted" || s === "removed") return "Deleted";
-      return "Modified";
-    }
-    if (s === "created" || s === "new" || s === "added") return "新增";
-    if (s === "deleted" || s === "removed") return "已删除";
-    return "已修改";
+    return window.taskDetailDiff.statusLabel(st, tDiff);
   }
 
   function confirmDelete(title, body) {

@@ -16,9 +16,12 @@ import httpx
 
 from . import ai_reviewer
 
+DEFAULT_IDLE_TIMEOUT_SEC = 60.0
+DEFAULT_MAX_CONTEXT_TOKENS = 900_000
+
 
 def _stream(client: httpx.Client, cfg: dict, body: dict, deadline: float | None,
-            idle_timeout_sec: float = 60.0) -> tuple[str, str, list, str, int]:
+            idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC) -> tuple[str, str, list, str, int]:
     url = cfg["baseUrl"].rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
@@ -88,7 +91,7 @@ def run_tool_loop(
     tool_executor: Callable[[str, dict], str], max_rounds: int = 0, max_calls: int = 0,
     timeout_sec: float = 0.0, final_max_tokens: int | None = None, tool_max_tokens: int | None = None,
     on_progress: Callable[[dict], None] | None = None, http_client: httpx.Client | None = None,
-    idle_timeout_sec: float = 60.0, max_context_tokens: int = 900_000,
+    idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC, max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
 ) -> dict[str, Any]:
     start = time.monotonic()
     deadline = (start + timeout_sec) if (timeout_sec and timeout_sec > 0) else None

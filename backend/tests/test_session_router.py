@@ -442,9 +442,6 @@ class TestSessionRouter(unittest.TestCase):
             eng="agy",
             mdl="gemini-4-neon-high",
             norm_session_policy="auto",
-            prompt="continue",
-            target_files=None,
-            anchors=None,
             prompt_notes=notes_same,
         )
         self.assertEqual(cid_same, "thr_mdl")
@@ -462,9 +459,6 @@ class TestSessionRouter(unittest.TestCase):
             eng="agy",
             mdl="gemini-4-carbon-high",
             norm_session_policy="auto",
-            prompt="continue",
-            target_files=None,
-            anchors=None,
             prompt_notes=notes_diff,
         )
         self.assertEqual(cid_diff, "")

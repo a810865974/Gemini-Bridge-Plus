@@ -31,25 +31,6 @@ def _table(rows):
     return table if len(_encode(table)) < len(_encode(rows)) else rows
 
 
-def expand_table(table):
-    """Exact inverse of _table for round-trip verification."""
-    if not isinstance(table, dict) or "columns" not in table or "rows" not in table:
-        return table
-    columns = table["columns"]
-    paths = table.get("pathByIndex")
-    path_idx = columns.index("path") if isinstance(paths, list) and "path" in columns else -1
-    missing_ctx = set(table.get("missingContextRows") or ())
-    out = []
-    for row_i, row in enumerate(table["rows"]):
-        item = dict(zip(columns, row))
-        if path_idx >= 0 and type(row[path_idx]) is int and 0 <= row[path_idx] < len(paths):
-            item["path"] = paths[row[path_idx]]
-        if row_i in missing_ctx:
-            item.pop("context", None)
-        out.append(item)
-    return out
-
-
 def _summarize_unified_diff(diff: str) -> dict:
     added = 0
     removed = 0

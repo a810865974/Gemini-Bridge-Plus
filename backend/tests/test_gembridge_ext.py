@@ -154,11 +154,28 @@ class TestGemBridgeExt(unittest.TestCase):
 
     def test_reversible_model_projections(self):
         from gemini_bridge.gembridge_ext.model_result import (
-            expand_table,
             omit_patch_diff,
             project_result,
             compact_response,
         )
+
+        def _expand_table(table):
+            """Exact inverse of _table for round-trip verification."""
+            if not isinstance(table, dict) or "columns" not in table or "rows" not in table:
+                return table
+            columns = table["columns"]
+            paths = table.get("pathByIndex")
+            path_idx = columns.index("path") if isinstance(paths, list) and "path" in columns else -1
+            missing_ctx = set(table.get("missingContextRows") or ())
+            out = []
+            for row_i, row in enumerate(table["rows"]):
+                item = dict(zip(columns, row))
+                if path_idx >= 0 and type(row[path_idx]) is int and 0 <= row[path_idx] < len(paths):
+                    item["path"] = paths[row[path_idx]]
+                if row_i in missing_ctx:
+                    item.pop("context", None)
+                out.append(item)
+            return out
         from gemini_bridge.gembridge_ext.multi_engine.manager import (
             MultiEngineManager, preview_delta, compact_digest, expand_digest)
         from gemini_bridge.gembridge_ext.mcp_hub import same_json
@@ -216,7 +233,7 @@ class TestGemBridgeExt(unittest.TestCase):
         dir_entries = [{"name": f"file_{i}.py", "type": "file", "bytes": i * 10} for i in range(12)]
         dir_table = project_result("list_directory", {"path": "/p", "entries": dir_entries, "next_offset": None})["entries"]
         self.assertIsInstance(dir_table, dict)
-        self.assertEqual(expand_table(dir_table), dir_entries)
+        self.assertEqual(_expand_table(dir_table), dir_entries)
         # Explicit opt-in include_diff=False (omit_patch_diff): clean write folds diff, dry_run/notes/truncated keep diff
         long_diff = "--- a/app.py\n+++ b/app.py\n@@ -10,2 +10,13 @@\n context\n-old_line\n+new_line_1\n+new_line_2\n" + ("+extra_line\n" * 10)
         clean_patch = {"path": "app.py", "written": True, "changed": True, "diff": long_diff, "diff_truncated": False}
@@ -240,13 +257,13 @@ class TestGemBridgeExt(unittest.TestCase):
         ]
         tri_proj = project_result("project_inspect", {"grep": {"q": tri_state_grep}})["grep"]["q"]
         self.assertIsInstance(tri_proj, dict)
-        self.assertEqual(expand_table(tri_proj), tri_state_grep)
+        self.assertEqual(_expand_table(tri_proj), tri_state_grep)
         # Non-string path values must not collide via Python True==1/False==0 dict keys
         bool_int_rows = [{"path": True, "v": 1}, {"path": 1, "v": 2}, {"path": True, "v": 3}, {"path": 1, "v": 4}]
         bi_proj = project_result("search_files", {"matches": bool_int_rows})["matches"]
         if isinstance(bi_proj, dict):
             self.assertNotIn("pathByIndex", bi_proj)
-            self.assertEqual(expand_table(bi_proj), bool_int_rows)
+            self.assertEqual(_expand_table(bi_proj), bool_int_rows)
         # Diff summary must count '--- ' and '+++ ' content lines inside a hunk
         tricky_diff = (
             "--- a/c.sql\n+++ b/c.sql\n@@ -1,2 +1,8 @@\n"
@@ -1939,7 +1956,6 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_turn_prompt_summary_and_per_reply_splitting(self) -> None:
         from gemini_bridge.gembridge_ext.gemini_chat_probe import (
             clean_gemini_chat_title,
-            compute_turn_id,
             summarize_turn_prompt,
         )
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
@@ -1955,10 +1971,8 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertNotIn("好的", s1)
         self.assertNotIn("你说", s1)
 
-        t1 = compute_turn_id("chat_a", "你说 修复磁吸窗口吸附问题")
-        t2 = compute_turn_id("chat_a", "你说 调整卡片胶囊高度")
-        self.assertTrue(t1 and t2 and t1 != t2)
-        self.assertEqual(t1, compute_turn_id("chat_a", "你说 修复磁吸窗口吸附问题"))
+        t1 = "turn-1"
+        t2 = "turn-2"
 
         # Same chatId, only 2 seconds apart, but distinct turnId -> split into 2 reply cards
         acts = [
@@ -2574,10 +2588,10 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine import (
             MultiEngineManager,
             _compact_raw_log,
-            _compute_agy_usage_delta,
             _inline_anchor_slices,
             _resolve_supported_effort,
             build_hygiene_prefix,
+            usage,
         )
 
         # 1. Level-2 title width (~10 CJK chars / 20 display width) and spoken filler / @mention stripping
@@ -2603,7 +2617,7 @@ class TestGemBridgeExt(unittest.TestCase):
         # 2. AGY cumulative -> single-turn delta usage
         prev_u = {"inputTokens": 293605, "cachedInputTokens": 3184219, "outputTokens": 17617, "reasoningOutputTokens": 11024, "totalTokens": 311222}
         curr_u = {"inputTokens": 296932, "cachedInputTokens": 3479039, "outputTokens": 18982, "reasoningOutputTokens": 11055, "totalTokens": 315914}
-        delta = _compute_agy_usage_delta(curr_u, prev_u)
+        delta = usage._usage_delta(curr_u, prev_u, disjoint_cache=True, is_new_thread=False)
         self.assertIsNotNone(delta)
         self.assertEqual(delta["inputTokens"], 3327)
         self.assertEqual(delta["cachedInputTokens"], 294820)
@@ -4469,7 +4483,7 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertIsNone(clamped4)
 
     def test_codex_per_turn_usage_delta_from_cumulative_total(self):
-        from gemini_bridge.gembridge_ext.multi_engine.manager import _compute_codex_usage_delta
+        from gemini_bridge.gembridge_ext.multi_engine import usage
 
         turn1_total = {
             "inputTokens": 120000,
@@ -4480,11 +4494,11 @@ class TestGemBridgeExt(unittest.TestCase):
             "cacheHitPct": 75.0,
         }
         # New thread uses cumulative total directly as full single-turn usage
-        u1 = _compute_codex_usage_delta(turn1_total, None, is_new_thread=True)
+        u1 = usage._usage_delta(turn1_total, None, disjoint_cache=False, is_new_thread=True)
         self.assertEqual(u1["totalTokens"], 122000)
 
         # Resumed thread without prior baseline returns None so caller falls back to `last`
-        self.assertIsNone(_compute_codex_usage_delta(turn1_total, None, is_new_thread=False))
+        self.assertIsNone(usage._usage_delta(turn1_total, None, disjoint_cache=False, is_new_thread=False))
 
         # Resumed thread with baseline computes exact multi-step delta across the turn
         turn2_total = {
@@ -4494,7 +4508,7 @@ class TestGemBridgeExt(unittest.TestCase):
             "reasoningTokens": 1100,
             "totalTokens": 325000,
         }
-        u2 = _compute_codex_usage_delta(turn2_total, turn1_total, is_new_thread=False)
+        u2 = usage._usage_delta(turn2_total, turn1_total, disjoint_cache=False, is_new_thread=False)
         self.assertEqual(u2["inputTokens"], 200000)
         self.assertEqual(u2["cachedInputTokens"], 190000)
         self.assertEqual(u2["outputTokens"], 3000)

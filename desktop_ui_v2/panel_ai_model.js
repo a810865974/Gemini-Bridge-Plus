@@ -624,8 +624,6 @@ export function createAiModelPanel({
   return {
     isAiModelReady,
     renderAiModelCard,
-    updateAiModelCardInPlace,
-    updateAiModelCardChrome,
     captureDraft,
     restoreDraft,
     loadAiConfig,
