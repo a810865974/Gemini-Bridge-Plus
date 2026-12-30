@@ -175,31 +175,32 @@ class TestHudPerfPhase2(unittest.TestCase):
         main_calls: list[str] = []
         hud_calls: list[str] = []
         worker_threads: list[int] = []
-        done = threading.Event()
+        main_done = threading.Event()
+        hud_done = threading.Event()
 
         class _Win:
-            def __init__(self, sink: list[str], delay: float = 0.0, mark_done: bool = False):
+            def __init__(self, sink: list[str], done_ev: threading.Event, delay: float = 0.0):
                 self._sink = sink
                 self._delay = delay
-                self._mark_done = mark_done
+                self._done_ev = done_ev
 
             def evaluate_js(self, js: str) -> None:
                 worker_threads.append(threading.get_ident())
                 if self._delay:
                     time.sleep(self._delay)
                 self._sink.append(js)
-                if self._mark_done:
-                    done.set()
+                self._done_ev.set()
 
-        main_win = _Win(main_calls, delay=0.05)
-        hud_win = _Win(hud_calls, mark_done=True)
+        main_win = _Win(main_calls, main_done, delay=0.05)
+        hud_win = _Win(hud_calls, hud_done)
         coalescer = desktop_ui.StateBroadcastCoalescer(lambda: [main_win, hud_win])
         try:
             main_tid = threading.get_ident()
             t0 = time.monotonic()
             coalescer.submit({"reason": "quota", "engine": "codex"})
             self.assertLess(time.monotonic() - t0, 0.04)
-            self.assertTrue(done.wait(timeout=2.0))
+            self.assertTrue(hud_done.wait(timeout=2.0))
+            self.assertTrue(main_done.wait(timeout=2.0))
             self.assertEqual(len(main_calls), 1)
             self.assertEqual(len(hud_calls), 1)
             self.assertEqual(main_calls[0], hud_calls[0])

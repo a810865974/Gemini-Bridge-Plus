@@ -343,30 +343,20 @@ class HostChatMediaTests(unittest.TestCase):
                 async def close(self) -> None:
                     return None
 
-            async def _fake_targets(port: int, timeout: float = 2.0):
-                return [{"type": "page", "url": chat_url, "webSocketDebuggerUrl": "ws://127.0.0.1:9223/page/live"}]
+            live_sess = _LiveSess("ws://127.0.0.1:9223/page/live")
 
-            async def _fake_create(url: str, **kwargs):
-                created_calls.append(url)
-                return {"id": "bg_1", "webSocketDebuggerUrl": "ws://127.0.0.1:9223/page/bg"}
-
-            async def _fake_close(tab_id: str, **kwargs):
-                closed_calls.append(tab_id)
+            async def _run_live(_port, _url, fn, **_kw):
+                return await fn(live_sess)
 
             with (
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
                 patch.object(host_chat_sync, "materialize_canvas_files", new_callable=AsyncMock) as canvas,
-                patch.object(host_chat_sync, "list_targets", side_effect=_fake_targets),
-                patch.object(host_chat_sync, "CdpSession", _LiveSess),
-                patch.object(host_chat_sync, "create_tab", side_effect=_fake_create),
-                patch.object(host_chat_sync, "close_tab", side_effect=_fake_close),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_live),
             ):
                 res = asyncio.run(host_chat_sync.sync_host_chat_once(state_dir, chat_id=chat_id))
             self.assertTrue(res["ok"])
             self.assertEqual(res["inserted"], 1)
             canvas.assert_not_awaited()
-            self.assertEqual(created_calls, [])
-            self.assertEqual(closed_calls, [])
 
     def test_high_res_media_candidates_upgrade_and_fallback(self):
         cands = host_chat_media._high_res_media_candidates(
@@ -451,13 +441,13 @@ class HostChatMediaTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             return start + seconds
 
+        async def _run_stub(_port, _url, fn, **_kw):
+            return await fn(AsyncMock())
+
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(host_chat_sync, "_resolve_target_chat", return_value=("c", "url", "title")),
-            patch.object(host_chat_sync, "_try_collect_live_tab", return_value=None),
-            patch.object(host_chat_sync, "create_tab", return_value={"id": "1", "webSocketDebuggerUrl": "ws"}),
-            patch.object(host_chat_sync, "CdpSession", return_value=AsyncMock()),
-            patch.object(host_chat_sync, "close_tab", new_callable=AsyncMock),
+            patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_stub),
             patch.object(host_chat_sync, "_collect_turns_from_tab",
                          return_value=([{"user_text": "q", "has_canvas": True, "raw_media": [
                              {"role": "assistant", "src": "blob:picture"},

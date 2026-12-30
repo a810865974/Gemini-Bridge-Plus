@@ -13,9 +13,10 @@ from ..effective_policy import EffectivePolicy, effective_scout_modes, resolve_e
 
 REVIEW_CHECKLIST_ITEMS = "死代码、重复逻辑/调用、不合理限制、多余过程/过度实现"
 HOST_SELF_AUDIT_HINT = "[自审] 交稿前确认自检全绿，逐文件通读全部 diff 与新建源码，核对调用链上下游、高频短路、死代码、重复逻辑/调用、不合理限制及过度实现。"
+_SCOUT_POST_EDIT_VERIFY_HINT = "改≥3文件或改公共符号/配置键/UI ID后，交稿前必派 project_scout(mode=verify) 查断链。"
 SCOUT_READ_HINTS = {
-    "smart": "[SCOUT] 定点查证用 project_inspect；摸清范围、排查遗漏、追查未知根因或多方向调查，先派 project_scout 并发探查，再按需用 project_inspect 核实细节。定点查证一轮未清，转派 project_scout。",
-    "all": "[SCOUT] 跨模块、改公共契约、凭现象排障或规划前，必先派 project_scout 并发摸清相关实现、复用点与全仓消费方，免重复查记忆；仅明确局部单点小修免用。",
+    "smart": f"[SCOUT] 定点查证用 project_inspect；摸清范围、排查遗漏、追查未知根因或多方向调查，先派 project_scout 并发探查，再按需用 project_inspect 核实细节。定点查证一轮未清，转派 project_scout。{_SCOUT_POST_EDIT_VERIFY_HINT}",
+    "all": f"[SCOUT] 跨模块、改公共契约、凭现象排障或规划前，必先派 project_scout 并发摸清相关实现、复用点与全仓消费方，免重复查记忆；仅明确局部单点小修免用。{_SCOUT_POST_EDIT_VERIFY_HINT}",
     "off": "",
 }
 _SCOUT_AUDIT_SPLIT_RULE = "多目标按改动符号或模块拆成 questions 并发查，每条聚焦一项并附相关旧行为摘要，禁单题包揽全仓排查。"
@@ -33,7 +34,7 @@ SCOUT_AUDIT_HINTS = {
 EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (
     "[REMINDER] 识别到任务(含宿主只读/方案确认)文末必附引用块，仅纯聊天问答省略（每项一行，6全角空格分隔，无·/冒号/理由/额度）："
-    "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核或无审核（去_web、Copilot省deep；凡含方案规划或询问要不要改时，必另起行列拟执行项，禁只写本轮调研，禁写待定，执行后对齐实测）"
+    "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核/小模型复核/无审核（去_web、Copilot省deep；涉及小模型侦察复核时须标明小模型复核或<外审>+小模型复核；凡含方案规划或询问要不要改时，必另起行列拟执行项，禁只写本轮调研，禁写待定，执行后对齐实测）"
 )
 
 _SEEN_REMINDER_LOCK = threading.Lock()
@@ -62,7 +63,13 @@ def _run_host_quota_refresh(base: Path) -> None:
     asyncio.run(mgr.get_dual_quota(force=True, engine="gemini_web_2"))
 
 
-def trigger_host_quota_refresh_async(state_dir: Path | None) -> bool:
+def trigger_host_quota_refresh_async(
+    state_dir: Path | None,
+    *,
+    trigger: str = "",
+    chat_id: str = "",
+    turn_id: str = "",
+) -> bool:
     """Non-blocking single-flight background refresh of gemini_web_2 (/usage) quota when enabled."""
     if state_dir is None:
         return False
@@ -80,6 +87,14 @@ def trigger_host_quota_refresh_async(state_dir: Path | None) -> bool:
         if dir_key in _HOST_QUOTA_REFRESH_INFLIGHT:
             return False
         _HOST_QUOTA_REFRESH_INFLIGHT.add(dir_key)
+
+    if trigger or chat_id or turn_id:
+        try:
+            from .host_quota_history import set_pending_quota_context
+
+            set_pending_quota_context(base, trigger=trigger, chat_id=chat_id, turn_id=turn_id)
+        except Exception:
+            pass
 
     def _worker() -> None:
         try:
@@ -165,31 +180,140 @@ def build_host_self_audit_hint(state_dir: Path | None, *, modes=None) -> str:
         return HOST_SELF_AUDIT_HINT
 
 
-def policy_fingerprint(cfg: dict[str, Any] | EffectivePolicy, state_dir: Path | None = None) -> tuple[Any, ...]:
+def _active_plan_for_prompt(state_dir: Path | None, *, project_id: str = "") -> dict[str, Any] | None:
+    if state_dir is None:
+        return None
+    try:
+        from .. import plan_store
+
+        return plan_store.get_active_plan(state_dir, project_id)
+    except Exception:
+        return None
+
+
+def _pending_plan_for_prompt(state_dir: Path | None, *, project_id: str = "") -> dict[str, Any] | None:
+    if state_dir is None:
+        return None
+    try:
+        from .. import plan_store
+
+        for p in plan_store.list_plans(state_dir, project_id=project_id, include_archived=False):
+            if p.get("status") == "pending_approval":
+                return p
+        return None
+    except Exception:
+        return None
+
+
+def _pending_plan_fp(plan: dict[str, Any] | None) -> tuple[str, int]:
+    if not isinstance(plan, dict) or not plan.get("id"):
+        return ("", 0)
+    return (str(plan["id"]), int(plan.get("revision") or 1))
+
+
+def build_pending_plan_line(plan: dict[str, Any] | None) -> str:
+    if not isinstance(plan, dict) or not plan.get("id"):
+        return ""
+    pid = str(plan["id"])
+    rev = int(plan.get("revision") or 1)
+    title = str(plan.get("title") or "").strip()[:36]
+    return f"[PENDING_PLAN #{pid}@{rev} | {title} | 待审批(改方案须同步plan_upsert)]"
+
+
+def _active_plan_fp(plan: dict[str, Any] | None) -> tuple[str, int, str, str, str, str]:
+    if not isinstance(plan, dict) or not plan.get("id"):
+        return ("", 0, "", "", "", "")
+    in_prog = next(
+        (s for s in (plan.get("steps") or []) if isinstance(s, dict) and s.get("status") == "in_progress"),
+        None,
+    )
+    step_id = str(in_prog.get("id") or "") if in_prog else ""
+    return (
+        str(plan["id"]),
+        int(plan.get("approved_revision") or 0),
+        str(plan.get("status") or ""),
+        step_id,
+        str(plan.get("review_timing") or "end"),
+        str(plan.get("commit_mode") or "manual"),
+    )
+
+
+def build_active_plan_line(plan: dict[str, Any] | None) -> str:
+    if not isinstance(plan, dict) or not plan.get("id"):
+        return ""
+    pid = str(plan["id"])
+    arev = int(plan.get("approved_revision") or 0)
+    title = str(plan.get("title") or "").strip()[:36]
+    raw_commit = str(plan.get("commit_mode") or "manual").strip().lower()
+    commit_label = "逐段提" if raw_commit == "auto_step" else "完工提" if raw_commit in ("auto_end", "auto") else "手动"
+    raw_timing = str(plan.get("review_timing") or "end").strip().lower()
+    timing_label = "逐段审" if raw_timing == "per_step" else "统一审"
+    in_prog = next(
+        (s for s in (plan.get("steps") or []) if isinstance(s, dict) and s.get("status") == "in_progress"),
+        None,
+    )
+    author = str((in_prog.get("author_engine") if in_prog else "") or plan.get("author_engine") or "auto").strip()
+    step_revs = in_prog.get("reviewer_engines") if isinstance(in_prog, dict) else None
+    if isinstance(step_revs, list) and step_revs:
+        reviewer = "+".join(str(x).strip() for x in step_revs if str(x).strip()) or "无"
+    else:
+        reviewer = str(plan.get("reviewer_engine") or "无").strip() or "无"
+    step_part = ""
+    if in_prog:
+        sid = str(in_prog.get("id") or "")
+        stitle = str(in_prog.get("title") or "").strip()[:24]
+        note = str(in_prog.get("note") or "").strip()
+        if note.startswith("[中断"):
+            step_part = f" | 续做={sid}:{stitle}"
+        else:
+            step_part = f" | 进行中={sid}:{stitle}"
+    return f"[ACTIVE_PLAN #{pid}@{arev} | {title} | 写={author} | 核={reviewer} | 审={timing_label} | 提={commit_label}{step_part}]"
+
+
+def policy_fingerprint(
+    cfg: dict[str, Any] | EffectivePolicy,
+    state_dir: Path | None = None,
+    *,
+    active_plan: dict[str, Any] | None = None,
+    pending_plan: dict[str, Any] | None = None,
+    project_id: str = "",
+) -> tuple[Any, ...]:
     """Write-side Scout audit changes have their own deduplication slot."""
     policy = cfg if isinstance(cfg, EffectivePolicy) else resolve_effective_policy(state_dir, cfg=cfg)
-    return (
+    plan = active_plan if active_plan is not None else _active_plan_for_prompt(state_dir, project_id=project_id)
+    pending = pending_plan if pending_plan is not None else _pending_plan_for_prompt(state_dir, project_id=project_id)
+    base = (
         policy.collab_mode, policy.collab_plugin_enabled,
         policy.codex_enabled, policy.codex_auto_call, policy.agy_enabled, policy.agy_auto_call,
         policy.gemini_web_enabled, policy.copilot_web_enabled,
         policy.review_mode, policy.cw_review_mode, policy.git_auto_commit,
         policy.scout_plugin_enabled, policy.scout_read_mode,
     )
+    pfp = _active_plan_fp(plan)
+    ppfp = _pending_plan_fp(pending)
+    extra = tuple(x for x in (pfp if pfp[0] else None, ("pending", *ppfp) if ppfp[0] else None) if x is not None)
+    return (*base, *extra) if extra else base
 
 
-def build_policy_constraint_line(cfg: dict[str, Any] | EffectivePolicy) -> str:
+def build_policy_constraint_line(
+    cfg: dict[str, Any] | EffectivePolicy,
+    *,
+    active_plan: dict[str, Any] | None = None,
+) -> str:
     policy = cfg if isinstance(cfg, EffectivePolicy) else resolve_effective_policy(None, cfg=cfg)
     gw_rev = policy.review_mode if policy.gemini_web_enabled else "off"
     cw_rev = policy.cw_review_mode if policy.copilot_web_enabled else "off"
+    has_plan = isinstance(active_plan, dict) and bool(active_plan.get("id"))
     parts: list[str] = []
     if not policy.collab_enabled:
         parts.append("多模型协作=关（主控自行处理，显式指定除外）")
-    if gw_rev == "off" and cw_rev == "off":
-        parts.append("外审=关（规划/分工块禁主动列外审，核验仅写无审核/自核，显式要求除外）")
-    elif gw_rev == "off":
-        parts.append("外审=单路（仅启用Copilot，已关闭路径禁主动列审）")
-    elif cw_rev == "off":
-        parts.append("外审=单路（仅启用Gemini，已关闭路径禁主动列审）")
+    if not has_plan:
+        if gw_rev == "off" and cw_rev == "off":
+            parts.append("外审=关（规划/分工块禁主动列外审，核验仅写无审核/自核，显式要求除外）")
+        elif gw_rev == "off":
+            parts.append("外审=单路（仅启用Copilot，已关闭路径禁主动列审）")
+        elif cw_rev == "off":
+            parts.append("外审=单路（仅启用Gemini，已关闭路径禁主动列审）")
 
     manual_engines: list[str] = []
     if policy.codex_enabled and not policy.codex_auto_call:
@@ -199,24 +323,33 @@ def build_policy_constraint_line(cfg: dict[str, Any] | EffectivePolicy) -> str:
     if manual_engines:
         parts.append(f"手动引擎={'/'.join(manual_engines)}（仅显式指定时调用）")
 
-    if policy.git_auto_commit:
-        parts.append("自动提交=开（仅限本轮验证通过的本地改动，不含 push/amend/reset）")
-    else:
-        parts.append("自动提交=关（仅显式指令时提交）")
+    if not has_plan:
+        if policy.git_auto_commit:
+            parts.append("自动提交=开（仅限本轮验证通过的本地改动，不含 push/amend/reset）")
+        else:
+            parts.append("自动提交=关（仅显式指令时提交）")
 
-    return "[POLICY] " + "｜".join(parts)
+    return ("[POLICY] " + "｜".join(parts)) if parts else ""
 
 
 def build_turn_dispatch_reminder(
-    state_dir: Path | None, *, policy: EffectivePolicy | None = None,
+    state_dir: Path | None,
+    *,
+    policy: EffectivePolicy | None = None,
+    project_id: str = "",
 ) -> tuple[str, tuple[Any, ...] | None]:
     """Return dynamic dispatchReminder text and behavioral policy fingerprint."""
     if state_dir is None:
         return TURN_DISPATCH_REMINDER, None
     policy = policy or resolve_effective_policy(state_dir)
+    active_plan = _active_plan_for_prompt(state_dir, project_id=project_id)
+    pending_plan = _pending_plan_for_prompt(state_dir, project_id=project_id)
+    plan_line = build_active_plan_line(active_plan)
+    pending_line = build_pending_plan_line(pending_plan)
     scout = SCOUT_READ_HINTS[policy.scout_read_mode]
-    lines = (TURN_DISPATCH_REMINDER, scout, build_policy_constraint_line(policy))
-    return "\n".join(filter(None, lines)), policy_fingerprint(policy)
+    policy_line = build_policy_constraint_line(policy, active_plan=active_plan)
+    lines = (TURN_DISPATCH_REMINDER, plan_line, pending_line, scout, policy_line)
+    return "\n".join(filter(None, lines)), policy_fingerprint(policy, active_plan=active_plan, pending_plan=pending_plan)
 
 
 def format_pilot_guard_watermark(
@@ -339,11 +472,12 @@ def attach_turn_first_call_reminder(
         return raw
     key = _resolve_turn_reminder_key(session=session, turn_key=turn_key)
     policy = resolve_effective_policy(state_dir) if state_dir is not None else None
-    reminder_text, fp = build_turn_dispatch_reminder(state_dir, policy=policy)
+    project_id = str(session.get("project") or "") if isinstance(session, dict) else ""
+    reminder_text, fp = build_turn_dispatch_reminder(state_dir, policy=policy, project_id=project_id)
     if not _claim_turn_slot(_SEEN_REMINDER_KEYS, ("policy", fp), turn_key=key, max_entries=max_entries):
         return raw
     if state_dir is not None:
-        trigger_host_quota_refresh_async(state_dir)
+        trigger_host_quota_refresh_async(state_dir, trigger="mcp_first_call")
 
     def _next_pilot_guard() -> str:
         if state_dir is None:

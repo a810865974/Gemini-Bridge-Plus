@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 import asyncio
 import json
 import logging
@@ -32,6 +32,7 @@ from .checkpoints import CheckpointStore
 from .hub_runtime import get_hub
 from .multi_engine import get_multi_engine_manager
 from .multi_engine.common import DEFAULT_SYNC_GRACE_SEC, ENGINE_LABELS
+from . import plan_gate, plan_store
 from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore
 from .visual_download import (
@@ -130,15 +131,15 @@ def _project_inspect_summary(arguments: dict[str, Any]) -> str:
         return f"{label} {'、'.join(shown)}{extra}"
 
     parts = [
-        preview("读", [clean(item.get("path")) for item in values("read_items")[:8] if isinstance(item, dict)], paths=True),
+        preview("读", [clean(item.get("path")) for item in values("read_items") if isinstance(item, dict)], paths=True),
         preview("符", [
             f"{clean(item.get('path'))}:{clean(item.get('symbol'))}"
-            for item in values("read_symbols")[:8]
+            for item in values("read_symbols")
             if isinstance(item, dict) and clean(item.get("path")) and clean(item.get("symbol"))
         ]),
-        preview("纲", [clean(item) for item in values("outline_files")[:8]], paths=True),
-        preview("列", [clean(item) for item in values("list_dirs")[:8]], paths=True),
-        preview("搜", [clean(arguments.get("search_query")), *[clean(item) for item in values("grep_queries")[:6]]], quoted=True),
+        preview("纲", [clean(item) for item in values("outline_files")], paths=True),
+        preview("列", [clean(item) for item in values("list_dirs")], paths=True),
+        preview("搜", [clean(arguments.get("search_query")), *[clean(item) for item in values("grep_queries")]], quoted=True),
     ]
     return "；".join(filter(None, parts)) or "复合项目探针"
 
@@ -269,7 +270,7 @@ def _make_multi_engine_scope_resolver(me_mgr):
                     continue
                 cand = _resolve_project_target(resolver.projects, root, sx)
                 tfiles.append(str(cand))
-            return Scope(project_id, ("write", "command"), tfiles[:16], f"{badge} 代码执行与验证"[:240])
+            return Scope(project_id, ("write", "command"), tfiles, f"{badge} 代码执行与验证"[:240])
         known_projects = resolver.projects.config.get("projects") or {}
         if action == "agent_job_status" and arguments.get("job_ids") is not None:
             raw_ids = arguments.get("job_ids")
@@ -441,10 +442,10 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
         if action == "project_inspect":
             raw_targets: list[str] = []
             for key in ("read_items", "read_symbols"):
-                for item in (arguments.get(key) or [])[:8]:
+                for item in (arguments.get(key) or []):
                     if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
                         raw_targets.append(item["path"].strip())
-            for raw_p in (arguments.get("outline_files") or [])[:8]:
+            for raw_p in (arguments.get("outline_files") or []):
                 if isinstance(raw_p, str) and raw_p.strip():
                     raw_targets.append(raw_p.strip())
             resolved_targets: list[str] = []
@@ -621,16 +622,16 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
     def workspace_memory_update(
         section: str,
         content: str,
-        mode: str = "replace",
+        mode: Literal["replace", "append"] = "replace",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """更新工作区跨会话交接进度中的指定章节（目标/已定决策/已改文件/下一步/未决问题），禁止写入密钥。"""
+        """更新工作区交接进度章节（目标/已定决策/已改文件/下一步/未决问题，上限32KiB），禁写密钥。"""
         _, _, root = ctx.projects.select(project, None)
         return mem_store.update(root, section, content, mode=mode)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def ctl_todo(
-        todos: list[dict[str, Any]],
+        todos: Annotated[list[dict[str, Any]], Field(max_length=80)],
         title: str = "",
         replace: bool = True,
         project: str | None = None,
@@ -642,7 +643,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
     def ctl_report(
         message: str,
         phase: str = "",
-        progress: int | None = None,
+        progress: Annotated[int | None, Field(ge=0, le=100)] = None,
         title: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
@@ -663,7 +664,7 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
         grep_regex: bool = False,
         grep_case_sensitive: bool = False,
         grep_glob: str | None = None,
-        grep_context: int | None = None,
+        grep_context: Annotated[int | None, Field(ge=0, le=5)] = None,
         grep_files_only: bool = False,
         grep_expand: str | None = None,
         outline_files: list[str] | None = None,
@@ -674,7 +675,7 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
         worktree: str | None = None,
     ) -> dict[str, Any]:
         """定点只读查证。读取已知文件、符号、目录或精确检索目标；未知范围、遗漏排查和根因调查按当前侦察策略处理。
-        list_dirs, search_query (filenames), grep_queries (<=6 concurrent; sparse hits auto-expand context unless grep_context=0), outline_files (symbols+ranges), read_symbols ([{path,symbol}], +sha256), read_items ([{path,start_line,max_lines}], +sha256), expand_hits ({limit:1..6,outline,symbols,fallback_lines:0..200,max_total_chars:1000..32000} auto-expands top hits). Ex: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
+        list_dirs, search_query (filenames), grep_queries (<=12 concurrent; sparse hits auto-expand context unless grep_context=0), outline_files (symbols+ranges), read_symbols ([{path,symbol}], +sha256), read_items ([{path,start_line,max_lines}], +sha256), expand_hits ({limit:1..12,outline,symbols,fallback_lines:0..200,max_total_chars:1000..32000} auto-expands top hits). Ex: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
         _, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_inspect_impl,
@@ -700,12 +701,12 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
     async def parse_doc(
         path: str,
         start_char: int = 0,
-        max_chars: int = 24_000,
+        max_chars: Annotated[int, Field(ge=1000, le=60_000)] = 24_000,
         start_page: int = 1,
         end_page: int | None = None,
         max_pages: int = 40,
         ocr: bool = True,
-        visual_pages: list[int] | None = None, question: str = "",
+        visual_pages: Annotated[list[int] | None, Field(max_length=6)] = None, question: str = "",
         project: str | None = None,
     ) -> list:
         """提取 PDF 和 Office 文档的文本、表格与 OCR 内容。扫描件截断后从 ocr_next_page 续读。question 可筛选内容，visual_pages 指定 PDF 图页，传空列表仅取文本。"""
@@ -825,7 +826,7 @@ def _register_visual_and_browser_tools(ctx, state: Path, pdf_visual_dir: Path) -
         mode: str = "text",
         question: str = "",
         start_char: int = 0,
-        max_chars: int = 24_000,
+        max_chars: Annotated[int, Field(ge=500, le=100_000)] = 24_000,
         port: int | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
@@ -862,7 +863,8 @@ def _register_scout_tools(ctx, state: Path) -> None:
         max_rounds: int = DEFAULT_MAX_ROUNDS, max_calls: int = DEFAULT_MAX_CALLS,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC, max_concurrency: int = MAX_SCOUT_CONCURRENCY,
         include_evidence: bool = False,
-        scout_id: str = "", wait_sec: int = DEFAULT_WAIT_SEC,
+        scout_id: str = "",
+        wait_sec: Annotated[int, Field(ge=0, le=45)] = DEFAULT_WAIT_SEC,
     ) -> dict[str, Any]:
         """并发只读侦察。explore 定位代码、追溯讨论，verify 核查主张。按方向拆分 questions，向配置网关发送脱敏片段。超时将 scoutId 传入 scout_id 续等。"""
         pid, _, root = ctx.projects.select(project, worktree)
@@ -1043,7 +1045,7 @@ async def _fanout_agent_consult(
     }
 
 
-def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None:
+def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, state_dir: Path | None = None) -> None:
     mcp = ctx.mcp
 
     async def _start_agent_job(**params):
@@ -1065,7 +1067,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         anchors: list[dict[str, Any]] | None = None,
         relay_context: str = "",
         moderator_take: str = "",
-        wait_sec: int | None = None,
+        wait_sec: Annotated[int | None, Field(ge=0, le=40)] = None,
         explicit_override: bool = False,
         session_policy: str = "auto",
         review: bool = False,
@@ -1128,28 +1130,44 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         wait_sec: int | None = None,
         explicit_override: bool = False,
         session_policy: str = "auto",
+        plan_step_id: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
         """委派工作区编辑。默认 engine="auto" 遵循当前动态策略；仅用户明确指定引擎时传 explicit_override=true。用 target_files/anchors 限定范围，优先传 verify_cmds 由宿主验证。"""
         project_id, _, root = ctx.projects.select(project, None)
-        return await _start_agent_job(
-            project_id=project_id,
-            project_root=root,
-            prompt=prompt,
-            engine=engine,
-            readonly=False,
-            effort=effort,
-            model=model,
-            conversation_id=conversation_id,
-            target_files=target_files,
-            anchors=anchors,
-            verify_cmds=verify_cmds,
-            wait_sec=wait_sec,
-            explicit_override=explicit_override,
-            session_policy=session_policy,
-            cp_store=cp_store,
-            connection_id=_current_connection_id(),
-        )
+        step_id = str(plan_step_id or "").strip()
+        try:
+            res = await _start_agent_job(
+                project_id=project_id,
+                project_root=root,
+                prompt=prompt,
+                engine=engine,
+                readonly=False,
+                effort=effort,
+                model=model,
+                conversation_id=conversation_id,
+                target_files=target_files,
+                anchors=anchors,
+                verify_cmds=verify_cmds,
+                wait_sec=wait_sec,
+                explicit_override=explicit_override,
+                session_policy=session_policy,
+                cp_store=cp_store,
+                connection_id=_current_connection_id(),
+            )
+        except Exception as exc:
+            if step_id and state_dir is not None:
+                plan_store.mark_delegate_step_failed(state_dir, project_id, step_id, str(exc))
+            raise
+        if step_id and state_dir is not None and isinstance(res, dict):
+            jid = str(res.get("jobId") or "").strip()
+            if jid:
+                plan_store.bind_delegate_step(state_dir, project_id, step_id, jid)
+            if str(res.get("status") or "").lower() in ("failed", "cancelled", "interrupted"):
+                plan_store.mark_delegate_step_failed(
+                    state_dir, project_id, step_id, str(res.get("error") or res.get("status") or "failed")
+                )
+        return res
 
     _register_agent_job_tools(ctx, me_mgr)
 
@@ -1160,12 +1178,12 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_job_status(
         job_id: str = "",
-        job_ids: list[str] | None = None,
+        job_ids: Annotated[list[str] | None, Field(max_length=8)] = None,
         limit: int = 10,
-        wait_sec: int = 0,
+        wait_sec: Annotated[int, Field(ge=0, le=40)] = 0,
         wait_mode: str = "all",
         include_log_tail: bool = False,
-        tail_chars: int = 4000,
+        tail_chars: Annotated[int, Field(ge=200, le=16_000)] = 4000,
         project: str | None = None,
         preview_version: str | None = None,
         preview_versions: dict[str, str] | None = None,
@@ -1289,7 +1307,8 @@ def register_extensions(
     _register_project_memory(ctx, state)
     _register_scout_tools(ctx, state)
     _register_chat_log_tools(ctx, state)
-    _register_multi_engine_tools(ctx, cp_store, me_mgr)
+    _register_multi_engine_tools(ctx, cp_store, me_mgr, state_dir=state)
+    plan_gate.register_plan_tools(ctx, state)
     _register_scope_resolvers(ctx, cp_store, me_mgr)
 
     ctx.metadata.extend(list_builtin_plugins())

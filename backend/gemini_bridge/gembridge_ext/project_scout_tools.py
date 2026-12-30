@@ -4,11 +4,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from fnmatch import fnmatch
 from pathlib import Path
 
+from ..platform_files import validate_windows_path
+from ..project_tree import MAX_REGEX_LINE_CHARS, REGEX_SEARCH_TIMEOUT, compile_search_pattern
 from . import chat_transcripts, project_memory_ops, redactor
 from .config import is_link_or_junction
 from .path_rules import IGNORED_DIRS, is_sensitive_credential_name
@@ -61,11 +64,11 @@ SCOUT_TOOL_SCHEMAS = [
 
 
 def _checked(root: Path, value: str, *, blocked_roots=()) -> Path:
+    if os.name == "nt":
+        validate_windows_path(value)
     raw = root / value
     # Reject foreign drives and UNC shares before any filesystem lookup.
     if not raw.is_relative_to(root) or ".." in raw.relative_to(root).parts:
-        raise PermissionError
-    if os.name == "nt" and any(":" in part or part.rstrip(" .") != part for part in raw.relative_to(root).parts):
         raise PermissionError
     current = root
     for part in raw.relative_to(root).parts:
@@ -111,16 +114,24 @@ def _search(root: Path, base: Path, args: dict, blocked_roots) -> Iterator[str]:
     query = args["query"]
     if not query:
         raise ValueError
-    matcher = re.compile(query if args.get("regex") is True else re.escape(query), re.IGNORECASE)
+    is_regex = args.get("regex") is True
+    matcher = compile_search_pattern(query, regex=is_regex, case_sensitive=False)
+    deadline = (time.monotonic() + REGEX_SEARCH_TIMEOUT) if is_regex else None
     matches = 0
     chars = 0
     for path in _files(root, base, args.get("glob", ""), blocked_roots):
+        if deadline is not None and time.monotonic() > deadline:
+            raise ValueError("Regex search timed out; narrow the pattern, subdir, or glob.")
         try:
             if path.stat().st_size > _MAX_SEARCH_FILE_BYTES:
                 continue
             with path.open(encoding="utf-8", errors="replace") as source:
                 rel = path.relative_to(root).as_posix()
                 for number, line in enumerate(source, 1):
+                    if deadline is not None and (number & 511 == 0) and time.monotonic() > deadline:
+                        raise ValueError("Regex search timed out; narrow the pattern, subdir, or glob.")
+                    if is_regex and len(line) > MAX_REGEX_LINE_CHARS:
+                        continue
                     if matcher.search(line):
                         if matches >= _MAX_SEARCH_MATCHES or chars >= _MAX_TOOL_OUTPUT_CHARS:
                             yield f"... [truncated: reached limit ({matches} matches, {chars} chars); narrow subdir/glob/query]"
@@ -349,7 +360,10 @@ def build_scout_tool_executor(
             return f"[{key}] {text}"
         except PermissionError:
             return _OUTSIDE
-        except (OSError, KeyError, TypeError, ValueError, RuntimeError, OverflowError, re.error):
+        except ValueError as exc:
+            detail = str(exc).strip()
+            return f"ERROR: {detail}" if detail else "ERROR: invalid arguments or unreadable path"
+        except (OSError, KeyError, TypeError, RuntimeError, OverflowError, re.error):
             return "ERROR: invalid arguments or unreadable path"
 
     return execute

@@ -73,7 +73,7 @@ class FilePage(BaseModel, extra="forbid"):
 class PatchFile(BaseModel, extra="forbid"):
     path: str
     expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None
-    edits: Annotated[list[Edit], Field(min_length=1, max_length=12)]
+    edits: Annotated[list[Edit], Field(min_length=1, max_length=24)]
 
 
 class WriteFile(BaseModel, extra="forbid"):
@@ -83,8 +83,8 @@ class WriteFile(BaseModel, extra="forbid"):
 
 
 def _limit_batch_edits(files):
-    if sum(len(item.edits) for item in files) > 36:
-        raise ValueError("A patch batch may contain at most 36 edits.")
+    if sum(len(item.edits) for item in files) > 64:
+        raise ValueError("A patch batch may contain at most 64 edits.")
     return files
 
 
@@ -152,7 +152,7 @@ def _match_line_numbers(pattern, original, offsets, beg=0, end=None, *, limit=5)
     return found
 
 
-def _format_line_snippet(lines, start_idx, end_idx, *, max_lines=6, max_chars=400):
+def _format_line_snippet(lines, start_idx, end_idx, *, max_lines=14, max_chars=1200):
     end_idx = min(len(lines), start_idx + max_lines, end_idx)
     rendered = []
     total = 0
@@ -386,10 +386,10 @@ def _closest_lines_hint(original, offsets, needle, exact_pattern, fallback_patte
         best_score, best_start = _search_closest_window(lines, norm_needle, win, 0, full_hi)
     if best_score >= 0.45:
         div = _first_diverging_line_hint(lines, best_start, needle_lines)
-        return div + _format_line_snippet(lines, best_start, best_start + win)
+        return div + _format_line_snippet(lines, max(0, best_start - 6), min(len(lines), best_start + win + 6))
     if start_line is not None and 1 <= start_line <= len(lines):
         div = _first_diverging_line_hint(lines, start_line - 1, needle_lines)
-        return div + _format_line_snippet(lines, start_line - 1, start_line - 1 + win)
+        return div + _format_line_snippet(lines, max(0, start_line - 7), min(len(lines), start_line - 1 + win + 6))
     return ""
 
 
@@ -610,6 +610,23 @@ def _normalize_syntax_mode(mode: str | None) -> str:
     return m
 
 
+def _stale_sha_snippet(before: str, edits: list[Edit]) -> str:
+    sl = next((e.start_line for e in edits if e.start_line is not None), None)
+    if sl is None:
+        return ""
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", before)
+    if not lines or sl > len(lines):
+        return ""
+    return _format_line_snippet(lines, max(0, sl - 7), min(len(lines), sl + 6))
+
+
+def _attach_sha_on_mismatch(exc: ValueError, sha: str, include_hints: bool) -> ValueError:
+    msg = str(exc)
+    if include_hints and "old_text" in msg and "current_sha256=" not in msg:
+        return ValueError(f"{msg} [current_sha256={sha[:16]}]")
+    return exc
+
+
 def patch_at(
     path,
     name,
@@ -627,8 +644,12 @@ def patch_at(
     with _writers, pin_parents(path):
         sha, before = read_text(path)
         if not matches_expected_sha256(sha, expected):
-            raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
-        after = make_edit(before, edits, notes=notes)
+            snip = _stale_sha_snippet(before, edits)
+            raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.{snip}")
+        try:
+            after = make_edit(before, edits, notes=notes)
+        except ValueError as exc:
+            raise _attach_sha_on_mismatch(exc, sha, True) from exc
         data = after.encode("utf-8")
         if len(data) > MAX_FILE:
             raise ValueError("Result would exceed the 8 MiB project text limit.")
@@ -696,10 +717,14 @@ def plan_patches(paths, files, dry_run, *, include_hints=True, syntax_check: str
             sha, before = read_text(path)
             if not matches_expected_sha256(sha, item.expected_sha256):
                 if include_hints:
-                    raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
+                    snip = _stale_sha_snippet(before, item.edits)
+                    raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.{snip}")
                 raise ValueError("Stale sha256; re-read before editing.")
             notes: list[str] = []
-            after = make_edit(before, item.edits, include_hints=include_hints, notes=notes)
+            try:
+                after = make_edit(before, item.edits, include_hints=include_hints, notes=notes)
+            except ValueError as exc:
+                raise _attach_sha_on_mismatch(exc, sha, include_hints) from exc
             data = after.encode("utf-8")
             if len(data) > MAX_FILE:
                 raise ValueError("Result would exceed the 8 MiB project text limit.")
@@ -724,7 +749,10 @@ def plan_patches(paths, files, dry_run, *, include_hints=True, syntax_check: str
         except (OSError, ValueError) as exc:
             errors.append(f"{item.path}: {exc}")
     if errors:
-        raise ValueError("Batch patch validation failed; nothing was written:\n" + "\n".join(errors))
+        joined = "\n".join(errors)
+        if len(joined) > 4000:
+            joined = joined[:3960] + "\n... [errors truncated to 4000 chars]"
+        raise ValueError("Batch patch validation failed; nothing was written:\n" + joined)
     return plans
 
 
@@ -889,19 +917,19 @@ def add_edit_tools(mcp, projects):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def patch_project_files(
-        files: Annotated[list[PatchFile], Field(min_length=1, max_length=8), AfterValidator(_limit_batch_edits)],
+        files: Annotated[list[PatchFile], Field(min_length=1, max_length=16), AfterValidator(_limit_batch_edits)],
         dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """批量局部修改已有 UTF-8 文件。按原文匹配 old_text，可用 start_line 消歧、expected_sha256 校验版本。dry_run 仅预览。校验失败不写入，发布失败尝试回滚。"""
+        """批量局部修改 UTF-8 文件（≤16文件/单文件≤24/总≤64处）。匹配 old_text，可传 start_line、expected_sha256。dry_run 预览；校验失败不写，发布失败回滚。"""
         return await asyncio.to_thread(
             _patch_batch, projects, files, dry_run, project, worktree, syntax_check=syntax_check,
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def write_project_files(
-        files: Annotated[list[WriteFile], Field(min_length=1, max_length=6), AfterValidator(_limit_batch_bytes)],
+        files: Annotated[list[WriteFile], Field(min_length=1, max_length=10), AfterValidator(_limit_batch_bytes)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """批量新建或整文件替换 UTF-8 文件。替换需逐项指定 overwrite=true。批量校验失败不写入，单项写入失败不回滚其他成功项。"""
+        """批量新建或替换 UTF-8 文件（≤10文件，单文件≤96KiB/总≤256KiB）。替换需 overwrite=true；单项失败不回滚已成功项。"""
         return await asyncio.to_thread(_write_batch, projects, files, project, worktree)

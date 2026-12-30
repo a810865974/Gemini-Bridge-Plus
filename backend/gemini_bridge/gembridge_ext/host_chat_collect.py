@@ -1,8 +1,7 @@
-"""Port-9223 tab reuse, hydration checks, RID-based turn collection, load_older, and isolated Canvas relocation."""
+"""Port-9223 single-tab hydration checks, RID-based turn collection, and load_older helpers."""
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 from typing import Any
@@ -12,7 +11,7 @@ from . import gemini_chat_probe
 from .chat_dom_extract import load_older_batches, wait_for_turns
 from .chat_dom_identity import normalize_rid, resolve_turn_identity_key
 from .chat_transcripts import compute_turn_hash, recorded_card_turns
-from .gemini_web.cdp_client import CdpSession, close_tab, create_tab, is_gemini_page_url, list_targets
+from .gemini_web.cdp_client import CdpSession, is_gemini_page_url, list_targets
 from .host_chat_grouping import (
     assign_turn_ownership_and_batches,
     compute_targeted_has_more,
@@ -20,7 +19,6 @@ from .host_chat_grouping import (
     make_load_older_probes,
     turn_display_card,
 )
-from .host_chat_media import materialize_canvas_files
 
 logger = logging.getLogger(__name__)
 
@@ -131,23 +129,6 @@ def slice_new_turns(
     return turns, False
 
 
-async def find_live_chat_ws(
-    port: int, chat_id: str, timeout_s: float, *, list_targets_fn=list_targets,
-) -> str:
-    try:
-        targets = await list_targets_fn(port, timeout=max(0.2, min(2.0, timeout_s)))
-    except Exception:
-        return ""
-    for target in targets:
-        if not isinstance(target, dict) or target.get("type") != "page":
-            continue
-        url = str(target.get("url") or "")
-        ws = str(target.get("webSocketDebuggerUrl") or "")
-        if ws and is_gemini_page_url(url) and gemini_chat_probe.parse_gemini_chat_url(url) == chat_id:
-            return ws
-    return ""
-
-
 async def close_session(sess) -> None:
     try:
         await asyncio.wait_for(sess.close(), 1)
@@ -155,35 +136,27 @@ async def close_session(sess) -> None:
         logger.debug("chat session close failed: %s", type(exc).__name__)
 
 
-@asynccontextmanager
-async def background_tab(
-    port: int, url: str, deadline: float, *,
-    background: bool = True,
-    create_tab_fn=create_tab,
-    close_tab_fn=close_tab,
-    cdp_session_cls=CdpSession,
-):
-    loop = asyncio.get_running_loop()
-    created = await create_tab_fn(
-        url, port=port, background=background, timeout=min(3.5, max(0.1, deadline - loop.time())),
-    )
-    tab_id = str(created.get("id") or "")
-    try:
-        ws = str(created.get("webSocketDebuggerUrl") or "")
-        if not ws or not tab_id:
-            raise ValueError("missing_tab_identity")
-        sess = cdp_session_cls(ws)
-        try:
-            await sess.connect(timeout=min(2.5, max(0.1, deadline - loop.time())))
-            yield sess
-        finally:
-            await close_session(sess)
-    finally:
-        if tab_id:
-            try:
-                await close_tab_fn(tab_id, port=port, timeout=2.0)
-            except Exception as exc:
-                logger.debug("chat tab close failed: %s", type(exc).__name__)
+def is_collection_complete(
+    chat_id: str,
+    turns: list[dict[str, Any]],
+    *,
+    targeted: bool,
+    cards: tuple[str, ...],
+    target_ids: list[str] | tuple[str, ...],
+) -> bool:
+    req_cards = {c for c in cards if c}
+    req_rids = {
+        normalize_rid(t, chat_id=chat_id) or str(t).strip()
+        for t in target_ids
+        if str(t or "").strip()
+    }
+    if not req_cards and not req_rids:
+        return True
+    got_cards = {turn_display_card(chat_id, t) for t in turns}
+    got_rids = {resolve_turn_identity_key(t, chat_id=chat_id) for t in turns}
+    cards_ok = (not targeted) or (not req_cards) or (req_cards <= got_cards)
+    rids_ok = (not req_rids) or (req_rids <= got_rids)
+    return bool(cards_ok and rids_ok)
 
 
 def _filter_requested_turns(
@@ -310,89 +283,3 @@ async def collect_turns_from_tab(
         meta["per_rid_errors"] = dict(dom_meta.get("per_rid_errors") or {})
         meta["dom_rid_order"] = dom_rid_order
     return new_turns, title, found_anchor
-
-
-async def try_collect_live_tab(
-    port: int, state_dir: Path, anchors: set[str], chat_id: str, deadline: float,
-    *, find_live_ws_fn=find_live_chat_ws, cdp_session_cls=CdpSession, collect_fn=collect_turns_from_tab,
-    **scope,
-) -> tuple[CdpSession, list[dict[str, Any]], str] | None:
-    loop = asyncio.get_running_loop()
-    ws_url = await find_live_ws_fn(port, chat_id, max(0.2, deadline - loop.time()))
-    if not ws_url:
-        return None
-    sess = cdp_session_cls(ws_url)
-    try:
-        await sess.connect(timeout=max(0.1, min(2.0, deadline - loop.time())))
-        turns, title, found = await collect_fn(
-            sess, state_dir, anchors, chat_id, min(deadline, loop.time() + 3.5), **scope,
-        )
-        req_cards = {c for c in (scope.get("cards") or ()) if c}
-        req_rids = {
-            normalize_rid(t, chat_id=chat_id) or str(t).strip()
-            for t in (scope.get("target_ids") or ())
-            if str(t or "").strip()
-        }
-        if scope.get("targeted") or req_rids:
-            got_cards = {turn_display_card(chat_id, t) for t in turns}
-            got_rids = {resolve_turn_identity_key(t, chat_id=chat_id) for t in turns}
-            cards_ok = (not scope.get("targeted")) or (not req_cards) or (req_cards <= got_cards)
-            rids_ok = not req_rids or (req_rids <= got_rids)
-            hit_any = bool(
-                (req_cards and (req_cards & got_cards))
-                or (req_rids and (req_rids & got_rids))
-                or (not req_cards and not req_rids)
-            )
-            if turns and (hit_any or (not scope.get("targeted") and (found or (not anchors and not scope.get("anchor_rids"))))):
-                meta = scope.get("meta")
-                if isinstance(meta, dict):
-                    meta["live_complete"] = bool(cards_ok and rids_ok)
-                return sess, turns, title
-        elif found or (not anchors and not scope.get("anchor_rids")):
-            return sess, turns, title
-    except TimeoutError as exc:
-        if str(exc) == "target_rid_streaming":
-            await close_session(sess)
-            raise
-        logger.debug("live chat unavailable: %s", exc)
-    except Exception as exc:
-        logger.debug("live chat unavailable: %s", type(exc).__name__)
-    await close_session(sess)
-    return None
-
-
-async def export_canvas_isolated(
-    port: int, url: str, cid: str, base: Path, turns: list[dict[str, Any]], deadline: float,
-    *, background_tab_fn=background_tab, wait_for_turns_fn=wait_for_turns,
-    materialize_canvas_fn=materialize_canvas_files,
-) -> None:
-    """Open an isolated background tab and relocate Canvas turns strictly by native RID."""
-    async with background_tab_fn(port, url, deadline) as sess:
-        targets = [
-            rid for t in turns
-            if (rid := resolve_turn_identity_key(t, chat_id=cid))
-        ]
-        rendered, _ = await wait_for_turns_fn(
-            sess, cid, deadline - 0.6, target_ids=targets, canvas_only=True,
-        )
-        by_rid: dict[str, int] = {}
-        fallback_canvas: list[int] = []
-        for rt in rendered:
-            if not rt.get("has_canvas"):
-                continue
-            ridx = rt.get("responseIndex")
-            if not isinstance(ridx, int):
-                continue
-            rt_id = resolve_turn_identity_key(rt, chat_id=cid)
-            if rt_id:
-                by_rid[rt_id] = ridx
-            fallback_canvas.append(ridx)
-        ready = []
-        for turn in turns:
-            tid = resolve_turn_identity_key(turn, chat_id=cid)
-            index = by_rid.get(tid) if tid else (fallback_canvas[0] if len(fallback_canvas) == 1 else None)
-            if index is not None:
-                turn["responseIndex"] = index
-                ready.append(turn)
-        if ready:
-            await materialize_canvas_fn(sess, base, ready, deadline)

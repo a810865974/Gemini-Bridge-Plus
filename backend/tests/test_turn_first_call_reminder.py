@@ -126,8 +126,10 @@ class TestTurnFirstCallReminder(unittest.TestCase):
         self.assertEqual(
             policy.SCOUT_READ_HINTS["smart"],
             "[SCOUT] 定点查证用 project_inspect；摸清范围、排查遗漏、追查未知根因或多方向调查，"
-            "先派 project_scout 并发探查，再按需用 project_inspect 核实细节。定点查证一轮未清，转派 project_scout。",
+            "先派 project_scout 并发探查，再按需用 project_inspect 核实细节。定点查证一轮未清，转派 project_scout。"
+            "改≥3文件或改公共符号/配置键/UI ID后，交稿前必派 project_scout(mode=verify) 查断链。",
         )
+        self.assertIn("小模型复核", policy.TURN_DISPATCH_REMINDER)
         self.assertEqual(
             policy.SCOUT_AUDIT_HINTS["smart"],
             "[侦察复核] 本轮改动≥3个源码文件，或涉及导出符号、签名、公共字段、配置键、CSS、i18n，"

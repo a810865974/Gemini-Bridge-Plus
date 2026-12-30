@@ -893,6 +893,19 @@ def _build_gemini_web_prefix(
             f'{label}：按工具可见性与实际需要选择读取方式。查看改动可用 git_read(action="diff", repo_path={repo})，'
             f"核实代码可用 {inspect_call}，{tail}"
         )
+    if is_followup:
+        gw_lines.append("轮次预算：本会话剩余往返有限，独立查证与互不相交写入请同轮合并，勿逐文件串行单发。")
+    else:
+        gw_lines.append(
+            "轮次预算：云侧硬上限约 11 轮工具往返（同轮并发只算 1 轮，满轮即截断且死会话不可续接）；"
+            "独立查证合并进单次 project_inspect 或同轮并发 2–4 路互补只读调用，R08 起停止零碎探索。"
+        )
+        if not readonly:
+            gw_lines.append(
+                "写入纪律：先读后改，强耦合跨文件改动放同一批 patch_project_files；"
+                "仅当文件集严格不相交时才同轮并发多批 patch_project_files / write_project_files；"
+                "严禁同轮并发修改同一文件，严禁将改码与读 diff/验证同轮并发。"
+            )
     if not readonly:
         clean_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c or "").strip()]
         if has_verify_cmd or clean_cmds:

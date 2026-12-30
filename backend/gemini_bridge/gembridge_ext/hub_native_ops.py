@@ -21,6 +21,7 @@ from .hud_org import mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import estimate_tokens
 from .mcp_discovery import resolve_launch_argv
 from .multi_engine import get_multi_engine_config, save_multi_engine_config
+from .plan_store import PLAN_OP_HANDLERS
 from .project_memory_ops import MEMORY_OP_HANDLERS
 from .task_progress import TaskProgressStore
 from .workspace_memory import WorkspaceMemoryStore
@@ -389,7 +390,8 @@ def _op_gemini_web_move_secondary_desktop(request: dict[str, Any], directory: Pa
         move_gemini_web_to_secondary_desktop(get_multi_engine_config(directory), engine=eng)
     )
     if isinstance(res, dict) and res.get("ok") and (res.get("moved") or res.get("windowState") == "other_desktop"):
-        save_multi_engine_config(directory, {"geminiWebWindowMode": "secondary_desktop"})
+        mode_key = "geminiWeb2WindowMode" if eng == "gemini_web_2" else "geminiWebWindowMode"
+        save_multi_engine_config(directory, {mode_key: "secondary_desktop"})
         res["windowMode"] = "secondary_desktop"
     return res
 
@@ -422,6 +424,14 @@ def _op_multi_engine_quota_get(request: dict[str, Any], directory: Path) -> dict
     snap["newModels"] = nm_status.get("newModels") or []
     snap["newModelsSeenAt"] = nm_status.get("newModelsSeenAt")
     return snap
+
+
+def _op_multi_engine_host_quota_stats(request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    from .multi_engine.host_quota_history import summarize_host_quota_history
+
+    days = int(request.get("days") or 7)
+    limit = int(request.get("limit") or 20)
+    return summarize_host_quota_history(directory, days=days, limit=limit)
 
 
 def _op_multi_engine_models_list(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -649,6 +659,7 @@ def _op_hub_probe(request: dict[str, Any], directory: Path) -> dict[str, Any]:
 
 NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     **MEMORY_OP_HANDLERS,
+    **PLAN_OP_HANDLERS,
     # MCP Hub
     "hub.status": _op_hub_status,
     "hub.server_tools": _op_hub_server_tools,
@@ -709,6 +720,7 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "multi_engine.gemini_web.probe_modes": _op_gemini_web_probe_modes,
     "multi_engine.gemini_web.restart_chrome": _op_gemini_web_restart_chrome,
     "multi_engine.quota.get": _op_multi_engine_quota_get,
+    "multi_engine.host_quota.stats": _op_multi_engine_host_quota_stats,
     "multi_engine.models.list": _op_multi_engine_models_list,
     "multi_engine.models.seen": _op_multi_engine_models_seen,
     "multi_engine.engine.test": _op_multi_engine_engine_test,

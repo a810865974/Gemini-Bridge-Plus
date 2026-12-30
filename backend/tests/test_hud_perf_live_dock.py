@@ -51,7 +51,7 @@ class TestControlStoreIndexesAndQueries(unittest.TestCase):
         store = Store(self.db_path, persistent_pool=False)
         with store.read_snapshot() as db:
             user_ver = db.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(user_ver, 2)
+            self.assertEqual(user_ver, 4)
             self.assertEqual(db.execute("PRAGMA cache_size").fetchone()[0], -16384)
             self.assertEqual(db.execute("PRAGMA temp_store").fetchone()[0], 2)
             idx_names = {

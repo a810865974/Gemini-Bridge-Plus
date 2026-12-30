@@ -18,8 +18,11 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
+from ..platform_files import validate_windows_path
+from ..project_tree import MAX_REGEX_LINE_CHARS, REGEX_SEARCH_TIMEOUT, compile_search_pattern
 from .doc_parser import (
     OcrBudget as OcrBudget,
     parse_doc_impl as parse_doc_impl,
@@ -43,6 +46,8 @@ def _safe_resolve_in_root(
     if callable(path_guard):
         target = Path(path_guard(base, raw)).resolve()
     else:
+        if os.name == "nt":
+            validate_windows_path(raw)
         target = (p if p.is_absolute() else (base / p)).resolve()
     try:
         rel_parts = target.relative_to(base).parts
@@ -491,12 +496,15 @@ def _grep_python(
     globs, context_lines, files_only, blocked_roots, resolve_candidate,
     case_sensitive: bool = False,
 ):
-    pattern = re.compile(query, 0 if case_sensitive else re.IGNORECASE) if regex else None
+    pattern = compile_search_pattern(query, regex=True, case_sensitive=case_sensitive) if regex else None
+    deadline = (time.monotonic() + REGEX_SEARCH_TIMEOUT) if pattern is not None else None
     q_low = query if case_sensitive else query.casefold()
     matches = []
     match_count = 0
     reason = None
     for path in _iter_project_files(base, max_files=max_files, blocked_roots=blocked_roots):
+        if deadline is not None and time.monotonic() > deadline:
+            raise ValueError("Regex search timed out; narrow the pattern, under path, or glob.")
         if path is None:
             reason = "scan_limit"
             break
@@ -513,7 +521,11 @@ def _grep_python(
         lines = text.splitlines()
         hits = {}
         for idx, line in enumerate(lines, 1):
+            if deadline is not None and (idx & 511 == 0) and time.monotonic() > deadline:
+                raise ValueError("Regex search timed out; narrow the pattern, under path, or glob.")
             if pattern:
+                if len(line) > MAX_REGEX_LINE_CHARS:
+                    continue
                 match = pattern.search(line)
                 offset = match.start() if match else -1
             elif case_sensitive:
@@ -564,7 +576,7 @@ def _grep_multi_python(
     for query in queries:
         if regex:
             try:
-                pat = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+                pat = compile_search_pattern(query, regex=True, case_sensitive=case_sensitive)
             except (re.error, ValueError, RecursionError, OverflowError) as exc:
                 st = _PyGrepState(None, "")
                 st.error = str(exc)
@@ -580,7 +592,13 @@ def _grep_multi_python(
         return [(st.matches, st.reason, st.error) for st in states]
 
     need_casefold = not regex and not case_sensitive
+    deadline = (time.monotonic() + REGEX_SEARCH_TIMEOUT) if regex else None
+    timed_out = False
     for path in _iter_project_files(base, max_files=max_files, blocked_roots=blocked_roots):
+        if deadline is not None and time.monotonic() > deadline:
+            for st in active_states:
+                st.error = "Regex search timed out; narrow the pattern, under path, or glob."
+            break
         if path is None:
             for st in active_states:
                 if st.reason is None:
@@ -599,12 +617,21 @@ def _grep_multi_python(
         lines = text.splitlines()
         file_active = list(active_states)
         for idx, line in enumerate(lines, 1):
+            if deadline is not None and (idx & 511 == 0) and time.monotonic() > deadline:
+                for st in active_states:
+                    st.error = "Regex search timed out; narrow the pattern, under path, or glob."
+                    st.file_hits.clear()
+                timed_out = True
+                break
             if not file_active:
                 break
             folded = line.casefold() if need_casefold else ""
             next_file_active: list[_PyGrepState] = []
             for st in file_active:
                 if st.pattern is not None:
+                    if len(line) > MAX_REGEX_LINE_CHARS:
+                        next_file_active.append(st)
+                        continue
                     try:
                         match = st.pattern.search(line)
                     except (re.error, RecursionError) as exc:
@@ -630,6 +657,8 @@ def _grep_multi_python(
                 if len(st.file_hits) < file_hit_limit:
                     next_file_active.append(st)
             file_active = next_file_active
+        if timed_out:
+            break
         for st in active_states:
             if st.file_hits:
                 _emit_python_grep_hits(rel, lines, st.file_hits, context_lines, line_len, st.matches)
@@ -1045,6 +1074,9 @@ def _anchor_centered_slice(
     return lo, hi, content, truncated
 
 
+_EXPAND_HITS_LIMIT = 12
+
+
 def _expand_inspect_hits(
     expand_hits: dict[str, Any],
     *,
@@ -1058,7 +1090,7 @@ def _expand_inspect_hits(
     outline_limit: int,
     max_lines_cap: int,
 ) -> list[dict[str, Any]]:
-    limit = _clamp_expand_int(expand_hits.get("limit"), 3, 1, 6)
+    limit = _clamp_expand_int(expand_hits.get("limit"), 3, 1, _EXPAND_HITS_LIMIT)
     raw_outline = expand_hits.get("outline", True)
     want_outline = raw_outline if isinstance(raw_outline, bool) else True
     raw_symbols = expand_hits.get("symbols")
@@ -1076,11 +1108,9 @@ def _expand_inspect_hits(
                     break
     fallback_lines = _clamp_expand_int(expand_hits.get("fallback_lines"), 0, 0, 200)
     max_total_chars = _clamp_expand_int(expand_hits.get("max_total_chars"), 12_000, 1_000, 32_000)
-
     candidates: list[str] = []
     seen_paths: set[str] = set()
     first_grep_line: dict[str, int] = {}
-
     if isinstance(search_hits, list):
         for raw_rel in search_hits:
             rel = str(raw_rel or "").strip()

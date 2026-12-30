@@ -123,13 +123,60 @@ async def _is_cdp_ready(port: int) -> bool:
         return False
 
 
+async def _poll_usage_session(
+    cdp: CdpSession, *, reload_first: bool, timeout_s: float,
+) -> dict[str, Any]:
+    if reload_first:
+        await cdp.send("Page.reload", {"ignoreCache": False}, timeout=5.0)
+        await asyncio.sleep(1.5)
+
+    deadline = monotonic() + max(4.0, float(timeout_s))
+    last_parsed: dict[str, Any] = {"ok": False, "error": "等待用量页加载超时"}
+    while monotonic() < deadline:
+        text = await cdp.eval("document.body ? document.body.innerText : ''", timeout=4.0)
+        if isinstance(text, str) and text.strip():
+            parsed = parse_usage_page_text(text)
+            if parsed.get("ok"):
+                return parsed
+            last_parsed = parsed
+            if "需要登录" in str(parsed.get("error") or ""):
+                return parsed
+        await asyncio.sleep(0.75)
+    return last_parsed
+
+
 async def fetch_gemini_web_quota(
     *,
     port: int = DEFAULT_CDP_PORT,
     force_reload: bool = True,
     timeout_s: float = 12.0,
+    auto_launch: bool = False,
+    use_host_channel: bool | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Read Gemini Web /usage quota over local Chrome CDP without launching Chrome cold."""
+    """Read Gemini Web /usage quota over local Chrome CDP; 9223 routes via HostChromeChannel."""
+    from ..multi_engine.common import DEFAULT_GEMINI_WEB2_PORT
+
+    web2_port = int((cfg or {}).get("geminiWeb2Port") or DEFAULT_GEMINI_WEB2_PORT)
+    via_host = use_host_channel if use_host_channel is not None else (int(port) == web2_port or bool(auto_launch))
+    if via_host:
+        from .host_channel import get_host_channel
+
+        channel = get_host_channel(int(port))
+        try:
+            return await channel.run_with_usage_tab(
+                USAGE_URL,
+                lambda cdp: _poll_usage_session(cdp, reload_first=False, timeout_s=timeout_s),
+                cfg=cfg,
+                auto_launch=bool(auto_launch),
+                timeout_s=timeout_s,
+            )
+        except (CdpError, Exception) as exc:
+            msg = str(exc)
+            if "未运行" in msg or "未获取到" in msg:
+                return {"ok": False, "error": msg}
+            return {"ok": False, "error": f"读取 Gemini Web 额度失败: {exc}"}
+
     async with _get_port_lock(int(port)):
         if not await _is_cdp_ready(port):
             return {"ok": False, "error": "Gemini Web Chrome 未运行"}
@@ -166,23 +213,9 @@ async def fetch_gemini_web_quota(
         cdp = CdpSession(ws_url)
         try:
             await cdp.connect(timeout=5.0)
-            if not created_tab_id and force_reload:
-                await cdp.send("Page.reload", {"ignoreCache": False}, timeout=5.0)
-                await asyncio.sleep(1.5)
-
-            deadline = monotonic() + max(4.0, float(timeout_s))
-            last_parsed: dict[str, Any] = {"ok": False, "error": "等待用量页加载超时"}
-            while monotonic() < deadline:
-                text = await cdp.eval("document.body ? document.body.innerText : ''", timeout=4.0)
-                if isinstance(text, str) and text.strip():
-                    parsed = parse_usage_page_text(text)
-                    if parsed.get("ok"):
-                        return parsed
-                    last_parsed = parsed
-                    if "需要登录" in str(parsed.get("error") or ""):
-                        return parsed
-                await asyncio.sleep(0.75)
-            return last_parsed
+            return await _poll_usage_session(
+                cdp, reload_first=bool(not created_tab_id and force_reload), timeout_s=timeout_s,
+            )
         except (CdpError, Exception) as exc:
             return {"ok": False, "error": f"读取 Gemini Web 额度失败: {exc}"}
         finally:

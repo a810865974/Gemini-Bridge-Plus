@@ -432,6 +432,35 @@ class ProjectScoutTests(unittest.TestCase):
             )
         self.assertFalse(err_res["ok"])
         self.assertEqual(err_res["error"], "HTTPStatusError")
+
+        # Transient RemoteProtocolError retries up to 2 times and recovers; 3rd failure surfaces error.
+        attempts = {"n": 0}
+
+        def _flaky_transport(_request):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise httpx.RemoteProtocolError("peer closed connection")
+            return _sse(dict(content="reconnected"))
+
+        with (
+            patch.object(flash_tool_client.time, "sleep"),
+            httpx.Client(transport=httpx.MockTransport(_flaky_transport)) as client,
+        ):
+            rec_res = run_tool_loop(self.state, "system", "question", SCOUT_TOOL_SCHEMAS, self.execute, http_client=client)
+        self.assertTrue(rec_res["ok"])
+        self.assertEqual(rec_res["answer"], "reconnected")
+        self.assertEqual(attempts["n"], 3)
+
+        def _always_drop(_request):
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+        with (
+            patch.object(flash_tool_client.time, "sleep"),
+            httpx.Client(transport=httpx.MockTransport(_always_drop)) as client,
+        ):
+            drop_res = run_tool_loop(self.state, "system", "question", SCOUT_TOOL_SCHEMAS, self.execute, http_client=client)
+        self.assertFalse(drop_res["ok"])
+        self.assertEqual(drop_res["error"], "RemoteProtocolError")
         self.assertEqual(err_res["rounds"], 1)
 
         # _prune_locked removes unfinished scout jobs older than 3600s while keeping fresh ones.
@@ -446,3 +475,105 @@ class ProjectScoutTests(unittest.TestCase):
             finally:
                 project_scout._SCOUT_JOBS.pop("stale_unfinished", None)
                 project_scout._SCOUT_JOBS.pop("fresh_unfinished", None)
+
+    def test_grep_code_rejects_redos_skips_long_line_and_times_out(self):
+        long_line = ("a" * (project_scout_tools.MAX_REGEX_LINE_CHARS + 64)) + "long_only_token"
+        (self.root / "long.py").write_text(f"{long_line}\nshort_hit = 1\n", encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            list(project_scout_tools._search(self.root, self.root, dict(query="(a+)+$", regex=True), set()))
+        err = self.execute("grep_code", dict(query="(a+)+$", regex=True))
+        self.assertTrue(err.startswith("ERROR:"))
+        self.assertIn("nested quantifiers", err.lower())
+
+        self.assertEqual(self.execute("grep_code", dict(query="long_only_token", regex=True)), "NO_MATCH")
+        found = self.execute("grep_code", dict(query="short_hit", regex=True))
+        self.assertIn("long.py:2: short_hit = 1", found)
+
+        ticks = iter([0.0, 10.0])
+        with patch.object(project_scout_tools.time, "monotonic", side_effect=lambda: next(ticks, 10.0)):
+            timed_out = self.execute("grep_code", dict(query="short_hit", regex=True))
+        self.assertTrue(timed_out.startswith("ERROR:"))
+        self.assertIn("timed out", timed_out.lower())
+
+    def test_checked_blocks_windows_reserved_names_and_control_chars(self):
+        with patch.object(project_scout_tools.os, "name", "nt"):
+            for bad in ("CON", "NUL", "sub/COM1.py", "bad\x01.py", "a\x00b.py"):
+                with self.assertRaises(PermissionError):
+                    project_scout_tools._checked(self.root.resolve(), bad)
+                self.assertEqual(
+                    self.execute("read_lines", dict(path=bad)),
+                    "ERROR: path outside project root",
+                )
+
+    def test_loop_guard_repeat_ping_pong_and_no_false_positives(self):
+        def mk(name: str, args: str | dict) -> dict:
+            raw = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            return dict(id="c", type="function", function=dict(name=name, arguments=raw))
+
+        # Identical signature 3x (regardless of JSON key ordering) triggers consecutive_repeat.
+        g_rep = flash_tool_client._LoopGuard()
+        self.assertFalse(g_rep.record(mk("read_lines", '{"path":"a.py","start":1,"end":50}')))
+        self.assertFalse(g_rep.record(mk("read_lines", '{"end":50,"start":1,"path":"a.py"}')))
+        self.assertTrue(g_rep.record(mk("read_lines", '{"start":1,"path":"a.py","end":50}')))
+        self.assertEqual(g_rep.reason, "consecutive_repeat:3")
+
+        # Strict A -> B -> A -> B ping-pong triggers ping_pong:ABAB.
+        g_pp = flash_tool_client._LoopGuard()
+        call_a = mk("grep_code", dict(query="foo", subdir="a.py"))
+        call_b = mk("read_lines", dict(path="a.py", start=1, end=40))
+        for call in (call_a, call_b, call_a):
+            self.assertFalse(g_pp.record(call))
+        self.assertTrue(g_pp.record(call_b))
+        self.assertEqual(g_pp.reason, "ping_pong:ABAB")
+
+        # Paginated read_lines on same file must NOT trigger.
+        g_page = flash_tool_client._LoopGuard()
+        for start in (1, 101, 201, 301, 401):
+            self.assertFalse(g_page.record(mk("read_lines", dict(path="a.py", start=start, end=start + 99))))
+        self.assertFalse(g_page.triggered)
+
+        # Different keywords grep on same file must NOT trigger.
+        g_grep = flash_tool_client._LoopGuard()
+        for kw in ("alpha", "beta", "gamma", "delta"):
+            self.assertFalse(g_grep.record(mk("grep_code", dict(query=kw, subdir="a.py"))))
+        self.assertFalse(g_grep.triggered)
+
+        # Invalid JSON arguments fall back to raw string without raising.
+        g_raw = flash_tool_client._LoopGuard()
+        for _ in range(2):
+            self.assertFalse(g_raw.record(mk("grep_code", "{bad_json")))
+        self.assertTrue(g_raw.record(mk("grep_code", "{bad_json")))
+
+    def test_run_tool_loop_triggers_loop_guard_forced_wrapup(self):
+        def call_sse(call_id: str, name: str, args: dict) -> httpx.Response:
+            return _sse(
+                dict(tool_calls=[dict(index=0, id=call_id, function=dict(name=name, arguments=json.dumps(args)))]),
+                finish="tool_calls",
+            )
+
+        def dup(i: int) -> httpx.Response:
+            return call_sse(f"c{i}", "read_lines", dict(path="example.py", start=1, end=10))
+
+        result = self.loop(dup(1), dup(2), dup(3), _sse(dict(content="wrapped_repeat")), max_rounds=10)
+        self.assertTrue(result["ok"] and result["forced_wrapup"] and result["loop_guard_triggered"])
+        self.assertEqual(result["loop_guard_reason"], "consecutive_repeat:3")
+        self.assertEqual(result["answer"], "wrapped_repeat")
+        self.assertEqual(result["rounds"], 4)
+        self.assertNotIn("tools", self.requests[-1])
+        self.assertEqual(self.requests[-1]["messages"][-1]["role"], "user")
+
+        self.requests.clear()
+
+        def call_a(i: int) -> httpx.Response:
+            return call_sse(f"a{i}", "grep_code", dict(query="probe"))
+
+        def call_b(i: int) -> httpx.Response:
+            return call_sse(f"b{i}", "read_lines", dict(path="example.py", start=1, end=5))
+
+        pp = self.loop(call_a(1), call_b(2), call_a(3), call_b(4), _sse(dict(content="wrapped_pp")), max_rounds=10)
+        self.assertTrue(pp["ok"] and pp["forced_wrapup"] and pp["loop_guard_triggered"])
+        self.assertEqual(pp["loop_guard_reason"], "ping_pong:ABAB")
+        self.assertEqual(pp["answer"], "wrapped_pp")
+        self.assertEqual(pp["rounds"], 5)
+        self.assertNotIn("tools", self.requests[-1])

@@ -91,6 +91,7 @@ def _stream_with_retry(
     include_usage: bool,
 ) -> tuple[tuple[str, str, list, str, int], bool]:
     rate_retries = 0
+    transport_retries = 0
     downgraded = False
     response: tuple[str, str, list, str, int] | None = None
     while True:
@@ -121,6 +122,18 @@ def _stream_with_retry(
                 time.sleep(delay)
                 continue
             raise
+        except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+            if transport_retries < 2:
+                delay = float(transport_retries + 1)
+                if deadline is not None:
+                    rem_wait = deadline - time.monotonic()
+                    if rem_wait <= 0:
+                        raise TimeoutError from exc
+                    delay = min(delay, rem_wait)
+                transport_retries += 1
+                time.sleep(delay)
+                continue
+            raise
     if response is None:
         raise RuntimeError("stream_retry_exhausted")
     return response, include_usage
@@ -135,6 +148,56 @@ def _execute(call: dict, executor: Callable[[str, dict], str]) -> str:
         return executor(function["name"], args)
     except Exception as exc:
         return f"ERROR: {type(exc).__name__}"
+
+
+class _LoopGuard:
+    """Detect degenerate identical-repeat or strict A->B->A->B ping-pong tool call loops."""
+
+    def __init__(self, repeat_threshold: int = 3) -> None:
+        self._repeat_threshold = max(2, int(repeat_threshold))
+        self._history: list[str] = []
+        self.triggered = False
+        self.reason = ""
+
+    @staticmethod
+    def signature(call: dict[str, Any]) -> str:
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "")
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, dict):
+            norm = json.dumps(raw_args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        else:
+            raw_str = "" if raw_args is None else str(raw_args)
+            try:
+                parsed = json.loads(raw_str or "{}")
+                norm = json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            except (TypeError, ValueError):
+                norm = raw_str.strip()
+        return f"{name}:{norm}"
+
+    def record(self, call: dict[str, Any]) -> bool:
+        self._history.append(self.signature(call))
+        if not self.triggered:
+            self._evaluate()
+        return self.triggered
+
+    def record_calls(self, calls: list[dict[str, Any]]) -> bool:
+        for call in calls:
+            self.record(call)
+        return self.triggered
+
+    def _evaluate(self) -> None:
+        n = len(self._history)
+        k = self._repeat_threshold
+        if n >= k and len(set(self._history[-k:])) == 1:
+            self.triggered = True
+            self.reason = f"consecutive_repeat:{k}"
+            return
+        if n >= 4:
+            a1, b1, a2, b2 = self._history[-4:]
+            if a1 == a2 and b1 == b2 and a1 != b1:
+                self.triggered = True
+                self.reason = "ping_pong:ABAB"
 
 
 def run_tool_loop(
@@ -159,8 +222,8 @@ def run_tool_loop(
     messages_chars = sum(len(json.dumps(m, ensure_ascii=False)) + 2 for m in messages)
     trace, evidence, previews = [], [], []
     count = 0
-    prompt_tokens = 0
-    next_prompt_tokens = 0
+    prompt_tokens = next_prompt_tokens = 0
+    loop_guard = _LoopGuard()
     answer = finish = error = ""
     forced = False
     round_limit = int(max_rounds) if (max_rounds and int(max_rounds) > 0) else None
@@ -179,7 +242,7 @@ def run_tool_loop(
                     (round_limit is not None and number == round_limit)
                     or (call_limit is not None and count >= call_limit)
                     or (context_limit is not None and next_prompt_tokens >= context_limit)
-                    or low_time
+                    or low_time or loop_guard.triggered
                 )
                 body: dict[str, Any] = dict(
                     model=cfg["model"],
@@ -240,6 +303,7 @@ def run_tool_loop(
                     added_chars += len(json.dumps(tool_msg, ensure_ascii=False)) + 2
                 messages_chars += added_chars
                 next_prompt_tokens = prompt_tokens + (added_chars // 3)
+                loop_guard.record_calls(calls)
     except (TimeoutError, httpx.TimeoutException):
         error = finish = "timeout"
     except Exception as exc:
@@ -254,7 +318,8 @@ def run_tool_loop(
                 rounds=len(trace), tool_calls=count, prompt_tokens=prompt_tokens,
                 elapsed_sec=round(time.monotonic() - start, 3),
                 finish_reason=finish, forced_wrapup=forced, fallback_used=fallback, fallback=fallback,
-                truncated=fallback, trace=trace, error=error)
+                truncated=fallback, loop_guard_triggered=loop_guard.triggered,
+                loop_guard_reason=loop_guard.reason, trace=trace, error=error)
 
 
 _llm_usage = threading.local()

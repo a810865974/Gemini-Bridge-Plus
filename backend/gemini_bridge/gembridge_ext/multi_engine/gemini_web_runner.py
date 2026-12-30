@@ -167,7 +167,7 @@ def _pool_config_from_settings(
 ) -> ChromePoolConfig:
     eng = _norm_web_engine(engine)
     port = settings["geminiWeb2Port"] if eng == "gemini_web_2" else settings["geminiWebPort"]
-    win_mode = str(settings.get("geminiWebWindowMode") or "minimized")
+    win_mode = str(settings.get("geminiWeb2WindowMode") or "secondary_desktop") if eng == "gemini_web_2" else str(settings.get("geminiWebWindowMode") or "minimized")
     config = ChromePoolConfig(
         foreground=win_mode == "foreground",
         window_mode=win_mode,

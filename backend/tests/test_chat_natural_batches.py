@@ -158,12 +158,12 @@ class ChatNaturalBatchesTests(unittest.TestCase):
 
             sess1 = AsyncMock()
             sess1.eval.return_value = {"url": url, "title": "Nat9", "turns": first_screen, "at_top": False, "hydrated": True}
+            async def _run_s1(_port, _url, fn, **_kw):
+                return await fn(sess1)
+
             with (
                 patch.object(scheduler, "_wake"),
-                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t1", "webSocketDebuggerUrl": "ws1"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess1),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_s1),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 scheduler.enqueue_card_sync(base, chat_id=cid, card_id="ops_20")
@@ -178,11 +178,12 @@ class ChatNaturalBatchesTests(unittest.TestCase):
                 {"scrolled": True, "atTop": False, "beforeTop": 500, "scrollTop": 0, "scrollHeight": 2000},
                 {"url": url, "title": "Nat9", "turns": full_window, "at_top": False, "hydrated": True},
             ]
+            async def _run_s2(_port, _url, fn, **_kw):
+                return await fn(sess2)
+
             with (
                 patch.object(scheduler, "_wake"),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t2", "webSocketDebuggerUrl": "ws2"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess2),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_s2),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 scheduler.enqueue_card_sync(base, chat_id=cid, card_id="ops_20", manual=True, load_older=True)

@@ -76,6 +76,7 @@ from .session_router import (
     RESUME_CACHE_MISS_THRESHOLD_PCT,
     SessionRouteDecision,
     decide_session_route,
+    detect_gemini_web_tool_exhausted,
 )
 from .usage import TurnUsage
 
@@ -572,6 +573,8 @@ def _persist_session_state(
     last_status: str = "",
     chat_url: str = "",
     active_task_id: str = "",
+    web_tool_exhausted: bool = False,
+    last_tool_rounds: int = 0,
 ) -> None:
     if not tid:
         return
@@ -645,8 +648,15 @@ def _persist_session_state(
         "declaredFiles": list(tracked_files),
         "lastResumeCacheMiss": last_resume_cache_miss,
         "chatUrl": (
-            str(chat_url or "").strip() if last_status not in ("failed", "error", "interrupted") else ""
-        ) or (str(prev_sess.get("chatUrl") or "").strip() if is_resumed else ""),
+            ""
+            if web_tool_exhausted
+            else (
+                (str(chat_url or "").strip() if last_status not in ("failed", "error", "interrupted") else "")
+                or (str(prev_sess.get("chatUrl") or "").strip() if is_resumed else "")
+            )
+        ),
+        "webToolExhausted": bool(web_tool_exhausted),
+        "lastToolRounds": int(last_tool_rounds or 0),
         **usage_fields,
     })
 
@@ -1172,6 +1182,20 @@ class _JobRunState:
         changed_files: list[str] | None = None,
         last_status: str = "",
     ) -> None:
+        web_exhausted, tool_rounds = detect_gemini_web_tool_exhausted(
+            engine=self.eng,
+            readonly=self.readonly,
+            changed_files=changed_files,
+            result=self.result if isinstance(self.result, dict) else None,
+            state_dir=getattr(self.mgr, "state", None),
+            created_ts=float(self.job.get("createdTs") or 0.0),
+            finished_ts=time.time(),
+            connection_id=self.norm_cid,
+        )
+        if web_exhausted:
+            self.job["notes"].append(
+                f"[Gemini Web 轮次预警] 本会话已触及工具轮次/配额上限（约 {tool_rounds} 轮），下次派发将自动新开会话接力。"
+            )
         _persist_session_state(
             self.mgr,
             tid,
@@ -1200,6 +1224,8 @@ class _JobRunState:
             changed_files=changed_files,
             last_status=last_status,
             chat_url=str((self.result or {}).get("chatUrl") or "") if isinstance(self.result, dict) else "",
+            web_tool_exhausted=web_exhausted,
+            last_tool_rounds=tool_rounds,
         )
 
     async def _retry_readonly_turn(
@@ -1207,7 +1233,17 @@ class _JobRunState:
         previous: dict[str, Any], session_id: str, resume_prompt: str, replay_prompt: str,
     ) -> tuple[dict[str, Any], str]:
         resume_id = str(previous.get("threadId") or session_id).strip()
-        if resume_id:
+        web_exhausted, _ = detect_gemini_web_tool_exhausted(
+            engine=self.eng,
+            readonly=self.readonly,
+            changed_files=[],
+            result=previous if isinstance(previous, dict) else None,
+            state_dir=getattr(self.mgr, "state", None),
+            created_ts=float(self.job.get("createdTs") or 0.0),
+            finished_ts=time.time(),
+            connection_id=self.norm_cid,
+        )
+        if resume_id and not web_exhausted:
             try:
                 return await self._run(resume_id, resume_prompt), resume_id
             except Exception:

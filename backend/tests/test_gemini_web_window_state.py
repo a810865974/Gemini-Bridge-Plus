@@ -139,7 +139,9 @@ class TestGeminiWebWindowState(unittest.TestCase):
             out = _op_gemini_web_move_secondary_desktop({"engine": "gemini_web_2"}, self.state_dir)
         self.assertTrue(out["ok"])
         self.assertEqual(out.get("windowMode"), "secondary_desktop")
-        self.assertEqual(get_multi_engine_config(self.state_dir)["geminiWebWindowMode"], "secondary_desktop")
+        cfg_after = get_multi_engine_config(self.state_dir)
+        self.assertEqual(cfg_after["geminiWeb2WindowMode"], "secondary_desktop")
+        self.assertEqual(cfg_after["geminiWebWindowMode"], "minimized")
         self.assertEqual(move_mock.call_args.kwargs["engine"], "gemini_web_2")
 
         with patch(

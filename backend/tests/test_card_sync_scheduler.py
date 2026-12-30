@@ -331,7 +331,7 @@ class CardSyncSchedulerTests(unittest.TestCase):
         transcripts.upsert_turns(self.base, chat_id="c", turns=[turn])
         missing = asyncio.run(
             host_chat_sync._save_attachments(
-                self.base, "c", "Title", [turn], None, True, 9223, "https://gemini.google.com/app/c",
+                self.base, "c", "Title", [turn], None,
                 9999999999.0, {},
             )
         )

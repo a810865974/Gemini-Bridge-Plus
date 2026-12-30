@@ -219,11 +219,13 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                 {"scrolled": False, "atTop": True},
             ]
             sessions = iter([sess1, sess2])
+
+            async def _run_next(_port, _url, fn, **_kw):
+                return await fn(next(sessions))
+
             with (
                 patch.object(scheduler, "_wake"),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "tab", "webSocketDebuggerUrl": "ws"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", side_effect=lambda *_: next(sessions)),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_next),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 scheduler.enqueue_card_sync(base, chat_id=cid, card_id="ops_20", manual=True, load_older=True)
@@ -284,11 +286,12 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
 
             sess_long = AsyncMock()
             sess_long.eval.side_effect = long_eval
+            async def _run_long(_port, _url, fn, **_kw):
+                return await fn(sess_long)
+
             with (
                 patch.object(scheduler, "_wake"),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "tabL", "webSocketDebuggerUrl": "wsL"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess_long),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_long),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 scheduler.enqueue_card_sync(base_long, chat_id=cid, card_id="ops_20", manual=True, load_older=True)
@@ -392,10 +395,10 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
 
             with patch.object(host_chat_sync, "materialize_canvas_files", AsyncMock()):
                 miss_10 = asyncio.run(host_chat_sync._save_attachments(
-                    base, cid, "Title", [t10], None, False, 9223, f"https://gemini.google.com/u/0/app/{cid}", 9e12, {},
+                    base, cid, "Title", [t10], None, 9e12, {},
                 ))
                 miss_50 = asyncio.run(host_chat_sync._save_attachments(
-                    base, cid, "Title", [t50], None, False, 9223, f"https://gemini.google.com/u/0/app/{cid}", 9e12, {},
+                    base, cid, "Title", [t50], None, 9e12, {},
                 ))
             self.assertEqual(miss_10["ops_10"], f"canvas:{rid10[:12]}")
             self.assertEqual(miss_50["ops_50"], "")
@@ -594,8 +597,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             transcripts.upsert_turns(base, chat_id=cid, turns=turns)
             missing = asyncio.run(
                 host_chat_sync._save_attachments(
-                    base, cid, "Title", turns, None, False, 9223, f"https://gemini.google.com/u/0/app/{cid}",
-                    9e12, {"ops_10": "canvas"},
+                    base, cid, "Title", turns, None, 9e12, {"ops_10": "canvas"},
                 )
             )
             self.assertEqual(missing.get("ops_10", ""), "")
@@ -607,8 +609,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             transcripts.upsert_turns(base, chat_id=cid, turns=text_only)
             still_missing = asyncio.run(
                 host_chat_sync._save_attachments(
-                    base, cid, "Title", text_only, None, False, 9223, f"https://gemini.google.com/u/0/app/{cid}",
-                    9e12, {"ops_20": "canvas"},
+                    base, cid, "Title", text_only, None, 9e12, {"ops_20": "canvas"},
                 )
             )
             self.assertEqual(still_missing.get("ops_20", ""), "canvas")
@@ -626,8 +627,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             with patch.object(host_chat_sync, "materialize_canvas_files", AsyncMock()):
                 first_missing = asyncio.run(
                     host_chat_sync._save_attachments(
-                        base, cid, "Title", [t1_canvas, t2_canvas], None, False, 9223,
-                        f"https://gemini.google.com/u/0/app/{cid}", 9e12, {},
+                        base, cid, "Title", [t1_canvas, t2_canvas], None, 9e12, {},
                     )
                 )
             need_token = first_missing["ops_30"]
@@ -635,8 +635,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             # Retry only sees turn 1 (which already has a saved canvas); turn 2's token must remain unmet.
             retry_missing = asyncio.run(
                 host_chat_sync._save_attachments(
-                    base, cid, "Title", [t1_canvas], None, False, 9223,
-                    f"https://gemini.google.com/u/0/app/{cid}", 9e12, {"ops_30": need_token},
+                    base, cid, "Title", [t1_canvas], None, 9e12, {"ops_30": need_token},
                 )
             )
             self.assertEqual(retry_missing["ops_30"], need_token)
@@ -711,8 +710,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             self.assertEqual(job2["pending_attachments"], long_needs)
             other_turn = {"user_text": "u1", "assistant_text": "a1", "task_group_id": "ops_10", "turn_id": "T10"}
             missing = asyncio.run(host_chat_sync._save_attachments(
-                base, cid, "Title", [other_turn], None, False, 9223,
-                f"https://gemini.google.com/u/0/app/{cid}", 9e12, {"ops_10": job2["pending_attachments"]},
+                base, cid, "Title", [other_turn], None, 9e12, {"ops_10": job2["pending_attachments"]},
             ))
             self.assertTrue(store.finish_attempt(base, job2, missing=missing["ops_10"], now=200.0))
             st2 = transcripts.get_card_sync_state(base, cid, "ops_10")
@@ -746,11 +744,11 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                 captured.append((deadline - asyncio.get_running_loop().time(), kwargs.get("locate_budget_s")))
                 return [], "Deep", False
 
+            async def _run_stub(_port, _url, fn, **_kw):
+                return await fn(AsyncMock())
+
             with (
-                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t", "webSocketDebuggerUrl": "ws"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=AsyncMock()),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_stub),
                 patch.object(host_chat_sync, "_collect_turns_from_tab", side_effect=fake_collect),
             ):
                 asyncio.run(host_chat_sync.sync_host_chat_once(base, chat_id=cid, load_older=True))

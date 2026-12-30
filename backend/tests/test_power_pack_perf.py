@@ -315,6 +315,43 @@ class TestPowerPackPerf(unittest.TestCase):
             self.assertIsNone(res_mock[1][2])
             self.assertEqual(len(res_mock[1][0]), 1)
 
+    def test_python_grep_redos_long_line_and_windows_path_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            long_line = ("x" * (power_pack.MAX_REGEX_LINE_CHARS + 64)) + "giant_only"
+            (root / "sample.py").write_text(f"{long_line}\nshort_target = 1\n", encoding="utf-8")
+            resolve = lambda rel: (root / rel) if (root / rel).is_file() else None  # noqa: E731
+            common = dict(
+                regex=True, max_matches=10, max_files=100, file_hit_limit=8, line_len=240,
+                globs=[], context_lines=0, files_only=False, blocked_roots=(),
+                resolve_candidate=resolve, case_sensitive=False,
+            )
+
+            with self.assertRaises(ValueError):
+                _grep_python(root, "(a+)+$", **common)
+
+            multi = _grep_multi_python(root, ["(a+)+$", "short_target", "giant_only"], **common)
+            self.assertEqual(multi[0][0], [])
+            self.assertIn("nested quantifiers", str(multi[0][2]).lower())
+            self.assertIsNone(multi[1][2])
+            self.assertEqual(len(multi[1][0]), 1)
+            self.assertEqual(multi[1][0][0]["line"], 2)
+            self.assertIsNone(multi[2][2])
+            self.assertEqual(multi[2][0], [])
+
+            single_long, _, single_err = _grep_python(root, "giant_only", **common)
+            self.assertEqual(single_long, [])
+            self.assertIsNone(single_err)
+
+            single_short, _, _ = _grep_python(root, "short_target", **common)
+            self.assertEqual(len(single_short), 1)
+            self.assertEqual(single_short[0]["line"], 2)
+
+            with mock.patch.object(power_pack.os, "name", "nt"):
+                for bad in ("CON", "sub/NUL.txt", "bad\x01.py"):
+                    with self.assertRaises(PermissionError):
+                        power_pack._safe_resolve_in_root(root, bad, path_guard=None)
+
 
 if __name__ == "__main__":
     unittest.main()

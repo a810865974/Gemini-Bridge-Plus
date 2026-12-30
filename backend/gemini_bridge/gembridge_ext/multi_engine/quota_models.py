@@ -191,19 +191,10 @@ class QuotaModelsManager:
         """Atomically read latest disk cache, merge new results, and persist under lock."""
         with self._quota_file_lock:
             p = self.quota_cache_path()
-            disk = None
-            if p.is_file():
-                data = read_json(p, None)
-                if isinstance(data, dict):
-                    disk = data
-            base = disk or fallback_base
+            disk = read_json(p, None) if p.is_file() else None
+            base = disk if isinstance(disk, dict) else fallback_base
             snap = self.merge_quota_snapshot(
-                base,
-                cfg=cfg,
-                codex_res=codex_res,
-                agy_res=agy_res,
-                web_res=web_res,
-                web2_res=web2_res,
+                base, cfg=cfg, codex_res=codex_res, agy_res=agy_res, web_res=web_res, web2_res=web2_res,
             )
             self._quota_cache = (time.monotonic(), dict(snap))
             self._disk_quota_loaded = True
@@ -211,6 +202,9 @@ class QuotaModelsManager:
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 write_json(p, snap)
+                if web2_res is not None:
+                    from .host_quota_history import record_host_quota_sample
+                    record_host_quota_sample(self._state, web2_res)
             except Exception:
                 pass
             return dict(snap)
@@ -331,18 +325,17 @@ class QuotaModelsManager:
         except OSError:
             pass
 
-    async def _read_gemini_web_quota(
-        self,
-        cfg: dict[str, Any],
-        *,
-        force_reload: bool = True,
-        engine: str = "gemini_web",
-    ) -> dict[str, Any]:
+    async def _read_gemini_web_quota(self, cfg: dict[str, Any], *, force_reload: bool = True, engine: str = "gemini_web") -> dict[str, Any]:
         from ..gemini_web.usage_quota import fetch_gemini_web_quota
 
-        port = int(cfg.get("geminiWeb2Port") or DEFAULT_GEMINI_WEB2_PORT) if engine == "gemini_web_2" else int(cfg.get("geminiWebPort") or DEFAULT_GEMINI_WEB_PORT)
+        is_web2 = engine == "gemini_web_2"
+        port = int(cfg.get("geminiWeb2Port") or DEFAULT_GEMINI_WEB2_PORT) if is_web2 else int(cfg.get("geminiWebPort") or DEFAULT_GEMINI_WEB_PORT)
         try:
-            return await fetch_gemini_web_quota(port=port, force_reload=force_reload, timeout_s=12.0)
+            return await fetch_gemini_web_quota(
+                port=port, force_reload=force_reload, timeout_s=12.0,
+                auto_launch=is_web2 and is_host_quota_enabled(cfg),
+                use_host_channel=is_web2, cfg=cfg if is_web2 else None,
+            )
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

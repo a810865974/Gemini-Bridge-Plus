@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import functools
 import http.server
@@ -41,7 +42,7 @@ from .gembridge_ext.desktop_prefs import (
     update_desktop_pref,
     update_desktop_prefs,
 )
-from .gembridge_ext.desktop_runtime import DesktopRuntime
+from .gembridge_ext.desktop_runtime import DesktopRuntime, open_archive_window, open_plan_window
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
 from .settings import read_json, state_dir, state_lock, write_json
@@ -271,6 +272,10 @@ class LocalStaticAssetServer:
     @property
     def archive_viewer_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/archive_viewer.html?desktop=1"
+
+    def plan_detail_url(self, plan_id: str = "") -> str:
+        q = f"&planId={quote(str(plan_id), safe='')}" if plan_id else ""
+        return f"http://127.0.0.1:{self.port}/plan_detail.html?desktop=1{q}"
 
     def start(self) -> None:
         self._thread.start()
@@ -982,6 +987,10 @@ class DesktopBridgeApi:
         fn = self._hud_hooks.get("open_archive_viewer")
         return fn() if callable(fn) else {"ok": False, "error": "归档窗口未初始化"}
 
+    def open_plan_detail(self, plan_id: str = "") -> dict:
+        fn = self._hud_hooks.get("open_plan_detail")
+        return fn(str(plan_id or "")) if callable(fn) else {"ok": False, "error": "规划详情窗口未初始化"}
+
     def open_project_folder(self, project_id: str = "") -> dict:
         res = self.dispatch({"v": 1, "op": "hud.open_project_folder", "projectId": str(project_id or "")})
         if res.get("ok"):
@@ -1479,7 +1488,7 @@ class SingleInstanceGuard:
 
 
 class StateBroadcastCoalescer:
-    """Non-blocking coalescing JS dispatcher so slow WebView2 evaluate_js calls never stall 0.35s polling."""
+    """Non-blocking per-window coalescing JS dispatcher so a slow window never stalls other windows or polling."""
 
     def __init__(
         self,
@@ -1490,10 +1499,9 @@ class StateBroadcastCoalescer:
         self._collect_targets = collect_targets
         self._exiting = exiting or threading.Event()
         self._stop = threading.Event()
-        self._wake = threading.Event()
         self._lock = threading.Lock()
-        self._pending: dict | None = None
-        self._thread: threading.Thread | None = None
+        self._slots: dict[int, dict[str, object]] = {}
+        self._executor: ThreadPoolExecutor | None = None
 
     @staticmethod
     def _merge_payload(prev: dict | None, incoming: dict) -> dict:
@@ -1521,42 +1529,81 @@ class StateBroadcastCoalescer:
     def submit(self, payload: dict) -> None:
         if self._exiting.is_set() or self._stop.is_set():
             return
+        try:
+            targets = list(self._collect_targets() or ())
+        except Exception:
+            targets = []
+        if not targets:
+            return
+        incoming = payload or {"reason": "state"}
+        to_schedule: list[int] = []
         with self._lock:
-            self._pending = self._merge_payload(self._pending, payload or {"reason": "state"})
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._loop, daemon=True)
-                self._thread.start()
-            self._wake.set()
+            if self._exiting.is_set() or self._stop.is_set():
+                return
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gb-js-push")
+            active_keys: set[int] = set()
+            for win in targets:
+                key = id(win)
+                active_keys.add(key)
+                slot = self._slots.get(key)
+                if slot is None:
+                    slot = {"win": win, "pending": None, "in_flight": False}
+                    self._slots[key] = slot
+                else:
+                    slot["win"] = win
+                slot["pending"] = self._merge_payload(slot["pending"], incoming)
+                if not slot["in_flight"]:
+                    slot["in_flight"] = True
+                    to_schedule.append(key)
+            for stale_key in [k for k, s in self._slots.items() if k not in active_keys and not s["in_flight"] and s["pending"] is None]:
+                self._slots.pop(stale_key, None)
+            executor = self._executor
+        for key in to_schedule:
+            try:
+                executor.submit(self._drain_window, key)
+            except RuntimeError:
+                with self._lock:
+                    slot = self._slots.get(key)
+                    if slot is not None:
+                        slot["in_flight"] = False
 
     def stop(self) -> None:
         self._stop.set()
-        self._wake.set()
+        with self._lock:
+            for slot in self._slots.values():
+                slot["pending"] = None
+            self._slots.clear()
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
-    def _loop(self) -> None:
-        while not self._stop.is_set() and not self._exiting.is_set():
-            self._wake.wait(timeout=0.5)
+    def _drain_window(self, key: int) -> None:
+        while True:
             with self._lock:
-                payload = self._pending
-                self._pending = None
-                self._wake.clear()
-            if payload is None or self._stop.is_set() or self._exiting.is_set():
-                continue
+                slot = self._slots.get(key)
+                if slot is None or self._stop.is_set() or self._exiting.is_set() or slot["pending"] is None:
+                    if slot is not None:
+                        slot["in_flight"] = False
+                        if self._stop.is_set() or self._exiting.is_set():
+                            self._slots.pop(key, None)
+                    return
+                payload = slot["pending"]
+                slot["pending"] = None
+                win = slot["win"]
             payload_json = json.dumps(payload, ensure_ascii=False)
             js = (
                 f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({payload_json})"
                 " : (window.__gbRefreshArchive && window.__gbRefreshArchive()))"
             )
             try:
-                targets = list(self._collect_targets() or ())
-            except Exception:
-                targets = []
-            for win in targets:
-                if self._stop.is_set() or self._exiting.is_set():
-                    break
-                try:
-                    win.evaluate_js(js)
-                except Exception:
-                    pass
+                win.evaluate_js(js)
+            except Exception as exc:
+                logger.debug("State broadcast evaluate_js failed: %s", exc)
 
 
 class ApprovalWatcher:
@@ -1676,10 +1723,30 @@ class ApprovalWatcher:
             pass
         return True
 
+    def _read_usage_state(self, conn: sqlite3.Connection) -> tuple[int, list[str]]:
+        try:
+            u_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
+            usage_id = int(u_row[0] or 0) if u_row else 0
+        except sqlite3.Error:
+            usage_id = 0
+        usage_engines: list[str] = []
+        if self._last_usage_id is not None and usage_id > self._last_usage_id:
+            try:
+                u_rows = conn.execute(
+                    "SELECT DISTINCT LOWER(TRIM(COALESCE(engine, ''))) "
+                    "FROM engine_usage_records WHERE rowid > ?",
+                    (self._last_usage_id,),
+                ).fetchall()
+                usage_engines = [str(r[0]) for r in u_rows if r and r[0] and str(r[0]) != "copilot_web"]
+            except sqlite3.Error:
+                usage_engines = []
+        return usage_id, usage_engines
+
     def poll_once(self) -> set[str]:
         db_path = self.directory / "control.sqlite3"
         state_sig: tuple | None = None
         usage_id: int = 0
+        usage_engines: list[str] = []
         changed = self._poll_memory()
         proj_path = self.directory / "projects.json"
         try:
@@ -1693,19 +1760,17 @@ class ApprovalWatcher:
             quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
         except OSError:
             quota_mtime = 0
+        chat_sig: int | None
         try:
             chat_sig = get_chat_revision(self.directory)
         except Exception:
-            chat_sig = 0
+            chat_sig = None
         if not db_path.is_file():
             self._close_ro_conn()
             current: set[str] = set()
         else:
             try:
-                from .gembridge_ext.hub_hud_ops import (
-                    read_hud_rev,
-                    read_sqlite_data_version,
-                )
+                from .gembridge_ext.hub_hud_ops import read_hud_rev, read_sqlite_data_version
                 from .gembridge_ext.live_file_index import files_rev
                 file_revision = files_rev()
                 now_ts = time.time()
@@ -1718,6 +1783,7 @@ class ApprovalWatcher:
                         and proj_mtime == self._last_proj_mtime
                         and quota_mtime == self._last_quota_mtime
                         and file_revision == getattr(self, "_last_file_revision", -1)
+                        and chat_sig is not None
                         and chat_sig == getattr(self, "_last_chat_sig", None)
                         and not self._seen_pending
                     ):
@@ -1733,30 +1799,17 @@ class ApprovalWatcher:
                             rev_token = ("rev", hud_rev) if hud_rev is not None else ("dv", data_version)
                             act_cnt = int(conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
                             self._last_active_calls = act_cnt
-                            try:
-                                u_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
-                                usage_id = int(u_row[0] or 0) if u_row else 0
-                            except sqlite3.Error:
-                                usage_id = 0
-                            usage_engines: list[str] = []
-                            if self._last_usage_id is not None and usage_id > self._last_usage_id:
-                                try:
-                                    u_rows = conn.execute(
-                                        "SELECT DISTINCT LOWER(TRIM(COALESCE(engine, ''))) "
-                                        "FROM engine_usage_records WHERE rowid > ?",
-                                        (self._last_usage_id,),
-                                    ).fetchall()
-                                    usage_engines = [str(r[0]) for r in u_rows if r and r[0] and str(r[0]) != "copilot_web"]
-                                except sqlite3.Error:
-                                    usage_engines = []
+                            usage_id, usage_engines = self._read_usage_state(conn)
+                            eff_chat_sig = chat_sig if chat_sig is not None else getattr(self, "_last_chat_sig", None)
                             state_sig = (
-                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision, chat_sig,
+                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision, eff_chat_sig,
                             )
                         except sqlite3.Error:
                             state_sig = None
                     if self.on_state_change is None or state_sig is not None:
                         self._last_file_revision = file_revision
-                        self._last_chat_sig = chat_sig
+                        if chat_sig is not None:
+                            self._last_chat_sig = chat_sig
                         self._last_data_version = data_version
                         self._last_proj_mtime = proj_mtime
                     if self.on_state_change is None:
@@ -2224,6 +2277,7 @@ def run_desktop_companion(
 
     _hud_open_lock = threading.Lock()
     _archive_open_lock = threading.Lock()
+    _plan_open_lock = threading.Lock()
 
     def open_hud_window() -> dict:
         with _hud_open_lock:
@@ -2337,42 +2391,12 @@ def run_desktop_companion(
         return {"ok": True, "created": True}
 
     def open_archive_viewer_window() -> dict:
-        with _archive_open_lock:
-            with runtime.lock:
-                aw = runtime.archive_window
-            if aw is not None:
-                try:
-                    aw.show()
-                    aw.restore()
-                    runtime.set_archive_visible(True)
-                    aw.evaluate_js("window.__gbRefreshArchive && window.__gbRefreshArchive()")
-                    return {"ok": True, "created": False}
-                except Exception:
-                    runtime.set_archive_window(None, visible=False)
-            arch_title = _plus_window_title("Archived Activity" if lang == "en" else "已归档记录")
-            aw = webview.create_window(
-                title=arch_title,
-                url=assets.archive_viewer_url,
-                js_api=api,
-                width=940,
-                height=640,
-                min_size=(700, 460),
-                resizable=True,
-            )
+        arch_title = _plus_window_title("Archived Activity" if lang == "en" else "已归档记录")
+        return open_archive_window(webview, assets, api, runtime, exiting, _archive_open_lock, arch_title)
 
-            def _on_archive_closing():
-                runtime.set_archive_visible(False)
-                if not exiting.is_set():
-                    try:
-                        aw.hide()
-                    except Exception:
-                        pass
-                    return False
-                return True
-
-            aw.events.closing += _on_archive_closing
-            runtime.set_archive_window(aw, visible=True)
-            return {"ok": True, "created": True}
+    def open_plan_detail_window(plan_id: str = "") -> dict:
+        plan_title = _plus_window_title("Plan Details" if lang == "en" else "规划详情")
+        return open_plan_window(webview, assets, api, runtime, exiting, _plan_open_lock, plan_title, plan_id)
 
     api.attach_hud_hooks({
         "show_console": lambda: show_window(),
@@ -2387,6 +2411,7 @@ def run_desktop_companion(
         "state": get_hud_state,
         "open_task_detail": open_task_detail_window,
         "open_archive_viewer": open_archive_viewer_window,
+        "open_plan_detail": open_plan_detail_window,
         "notify_state_change": runtime.notify_state_change,
         "apply_auto_mention_settings": auto_mention_rt.get("apply_settings"),
     })

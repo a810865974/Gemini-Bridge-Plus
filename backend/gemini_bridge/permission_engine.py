@@ -108,9 +108,20 @@ class ProtectedMCP(FastMCP):
         for tool in tools:
             slim_input = _strip_schema_titles(tool.inputSchema)
             if tool.name in COMPACT_TOOLS:
-                slim_input.setdefault("properties", {})["compact_result"] = {"type": "boolean"}
+                slim_input.setdefault("properties", {})["compact_result"] = {
+                    "type": "boolean",
+                    "description": "默认 false；传 true 将列表/表格结果压缩为列式结构省上下文。",
+                }
             if tool.name in DIFF_OPT_OUT_TOOLS:
-                slim_input.setdefault("properties", {})["include_diff"] = {"type": "boolean"}
+                diff_desc = (
+                    "默认 false（dry_run 或有告警时自动保留）；传 true 返回完整 unified diff。"
+                    if tool.name == "patch_project_files"
+                    else "默认 true；传 false 仅返回 diffSummary 省上下文。"
+                )
+                slim_input.setdefault("properties", {})["include_diff"] = {
+                    "type": "boolean",
+                    "description": diff_desc,
+                }
             tool.inputSchema = {**slim_input, "properties": {
                 **slim_input.get("properties", {}),
                 "session_id": {"type": "string", "description": "有会话编号时原样传入。"},
@@ -316,11 +327,59 @@ class Permissions:
             return project
         return None
 
+    def _project_root_path(self, project_id):
+        spec = (self.projects.config.get("projects") or {}).get(project_id)
+        root = spec.get("root") if isinstance(spec, dict) else None
+        return Path(root) if isinstance(root, str) and root else None
+
+    async def _await_approval_response(self, cid, aid, name, notes, *, session=None):
+        wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
+        final_row = await self._wait_for_approval(cid, aid, wait_seconds, session=session)
+        if final_row and final_row["status"] not in _ACTIVE_APPROVAL_STATES:
+            lang = self.store.language()
+            extra_notes = self.store.claim_pending_notes(
+                self._session_cid(cid, session), name, session["token"] if session else None
+            )
+            combined_notes = [*(notes or []), *(extra_notes or [])]
+            error_type = PermissionError
+            if final_row["result"]:
+                with self.store.read_tx() as db:
+                    current_revision, _ = self.store.policy(db, final_row["cid"], final_row["project"])
+                if current_revision == final_row["revision"]:
+                    original = types.CallToolResult.model_validate_json(final_row["result"])
+                    return self.attach_notes(original, combined_notes)
+                err_msg = t("permission.project_permissions_changed", lang=lang)
+            elif final_row["status"] == "denied":
+                err_msg = t("permission.owner_denied", lang=lang)
+            elif final_row["status"] == "failed":
+                err_msg = t("permission.execution_failed", lang=lang)
+                error_type = RuntimeError
+            else:
+                status = t(f"activity.status.{final_row['status']}", lang=lang)
+                err_msg = t("permission.approval_closed", lang=lang, status=status)
+            if combined_notes:
+                err_result = types.CallToolResult(
+                    isError=True, content=[types.TextContent(type="text", text=err_msg)]
+                )
+                return self.attach_notes(err_result, combined_notes)
+            raise error_type(err_msg)
+        receipt = {"id": aid, "status": "pending", "next": self._text("permission.approval_next")}
+        if notes:
+            receipt["_owner_messages"] = notes
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
+            structuredContent=receipt,
+        )
+
     async def call(self, cid, name, arguments):
         self.identity(cid)
         arguments = dict(arguments or {})
         compact = name in COMPACT_TOOLS and arguments.pop("compact_result", False) is True
-        omit_diff = name in DIFF_OPT_OUT_TOOLS and arguments.pop("include_diff", True) is False
+        raw_include_diff = arguments.pop("include_diff", None) if name in DIFF_OPT_OUT_TOOLS else None
+        omit_diff = name in DIFF_OPT_OUT_TOOLS and (
+            raw_include_diff is False
+            or (raw_include_diff is None and name == "patch_project_files" and not arguments.get("dry_run"))
+        )
         session_id = arguments.pop("session_id", None)
         session = self.store.check_chat_ticket(cid, session_id)
         sess_ctx = current_session.set(session)
@@ -443,6 +502,17 @@ class Permissions:
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
         if mode == "deny":
             raise PermissionError(session_deny_reason or t("permission.project_action_denied", lang=lang))
+        from .gembridge_ext.plan_gate import check_plan_gate
+
+        plan_gate_res = check_plan_gate(
+            self.store.directory, action=name, args=a, scope=scope, project_root=self._project_root_path(scope.project),
+        )
+        if plan_gate_res["decision"] == "deny":
+            with self.store.tx() as db:
+                self.store.event(db, None, cid, scope.project, name, "denied", plan_gate_res["reason"][:800])
+            raise PermissionError(plan_gate_res["reason"])
+        if plan_gate_res["decision"] == "ask":
+            mode = "ask"
         if mode in ("ask", "ai_assist", "ai_auto"):
             if len(json.dumps(a)) > 4 * 1024 * 1024:
                 raise ValueError(t("permission.approval_too_large", lang=lang))
@@ -505,12 +575,21 @@ class Permissions:
                     if interrupted := self.owner_interruption(db, cid, tool, scope, session):
                         return interrupted
                     snap_payload = {"signature": signature, "permissions": scope.permissions, "mode": mode}
+                    if plan_gate_res.get("plan_id"):
+                        snap_payload["planGate"] = {
+                            "planId": plan_gate_res["plan_id"],
+                            "approvedRevision": plan_gate_res["approved_revision"],
+                            "outOfScope": plan_gate_res.get("out_of_scope") or [],
+                        }
                     if ai_review is not None:
                         snap_payload["aiReview"] = ai_review
                     if session:
                         snap_payload["session"] = {"token": session["token"], "revision": session["revision"]}
                         if name == "run_command":
                             snap_payload["replyNotice"] = approval_notice(a["command"], lang=lang)
+                    display_impact = scope.localized_impact(lang=lang)
+                    if plan_gate_res["decision"] == "ask" and plan_gate_res.get("reason"):
+                        display_impact = f"{plan_gate_res['reason']} · {display_impact}"[:1800]
                     aid = self.store.enqueue(
                         db,
                         self.instance,
@@ -526,49 +605,13 @@ class Permissions:
                         project_asks=project_mode in ("ask", "ai_assist", "ai_auto"),
                         compact_result=compact_result,
                         omit_diff=omit_diff,
-                        display_impact=scope.localized_impact(lang=lang),
+                        display_impact=display_impact,
                         lang=lang,
                     )
                     notes = self.store.claim_notes(
                         db, self._session_cid(cid, session), name, time.time(), session["token"] if session else None
                     )
-                wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
-                final_row = await self._wait_for_approval(cid, aid, wait_seconds, session=session)
-                if final_row and final_row["status"] not in _ACTIVE_APPROVAL_STATES:
-                    lang = self.store.language()
-                    extra_notes = self.store.claim_pending_notes(
-                        self._session_cid(cid, session), name, session["token"] if session else None
-                    )
-                    combined_notes = [*(notes or []), *(extra_notes or [])]
-                    error_type = PermissionError
-                    if final_row["result"]:
-                        with self.store.read_tx() as db:
-                            current_revision, _ = self.store.policy(db, final_row["cid"], final_row["project"])
-                        if current_revision == final_row["revision"]:
-                            original = types.CallToolResult.model_validate_json(final_row["result"])
-                            return self.attach_notes(original, combined_notes)
-                        err_msg = t("permission.project_permissions_changed", lang=lang)
-                    elif final_row["status"] == "denied":
-                        err_msg = t("permission.owner_denied", lang=lang)
-                    elif final_row["status"] == "failed":
-                        err_msg = t("permission.execution_failed", lang=lang)
-                        error_type = RuntimeError
-                    else:
-                        status = t(f"activity.status.{final_row['status']}", lang=lang)
-                        err_msg = t("permission.approval_closed", lang=lang, status=status)
-                    if combined_notes:
-                        err_result = types.CallToolResult(
-                            isError=True, content=[types.TextContent(type="text", text=err_msg)]
-                        )
-                        return self.attach_notes(err_result, combined_notes)
-                    raise error_type(err_msg)
-                receipt = {"id": aid, "status": "pending", "next": self._text("permission.approval_next")}
-                if notes:
-                    receipt["_owner_messages"] = notes
-                return types.CallToolResult(
-                    content=[types.TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
-                    structuredContent=receipt,
-                )
+                return await self._await_approval_response(cid, aid, name, notes, session=session)
         return await self.execute(cid, name, a, scope, revision, session=session)
 
     @staticmethod
@@ -774,6 +817,13 @@ class Permissions:
             self.background_jobs[call_id] = identity
         elif call is not None:
             self._notify_tool_finished(identity)
+        if failure is None and state in ("succeeded", "completed"):
+            try:
+                from .gembridge_ext.plan_gate import on_tool_succeeded
+
+                on_tool_succeeded(self.store.directory, action=name, args=args, scope=scope, result=result)
+            except Exception:
+                logger.debug("Plan gate post-execution hook failed", exc_info=True)
 
     def _call_sync_identity(self, call):
         if call is None:
@@ -1004,16 +1054,23 @@ class Permissions:
                     session_ok = bool(cur_sess and cur_sess["revision"] == sess_snap.get("revision"))
                 proj_mode = scope.mode(policy)
                 eff_mode, _ = self.effective_mode(proj_mode, scope, cur_sess["mode"] if cur_sess else None)
-                mode_ok = (
-                    (proj_mode == "allow" and eff_mode != "deny")
-                    if decision in ("allow_all", "allow_similar")
-                    else (eff_mode == expected_mode)
-                )
+                pg_snap = snapshot.get("planGate")
+                plan_gate_downgraded = isinstance(pg_snap, dict) and bool(pg_snap.get("outOfScope"))
+                if decision in ("allow_all", "allow_similar"):
+                    mode_ok = proj_mode == "allow" and eff_mode != "deny"
+                elif plan_gate_downgraded:
+                    mode_ok = eff_mode != "deny"
+                else:
+                    mode_ok = eff_mode == expected_mode
+                from .gembridge_ext.plan_gate import revalidate_approved_plan
+
+                plan_ok = revalidate_approved_plan(self.store.directory, scope.project, snapshot)
                 if (
                     scope.project != row["project"]
                     or scope.permissions != expected_permissions
                     or not session_ok
                     or not mode_ok
+                    or not plan_ok
                     or rev != latest["revision"]
                     or scope.targets != json.loads(row["targets"])
                     or signature != expected_signature

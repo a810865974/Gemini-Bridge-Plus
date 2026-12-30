@@ -54,6 +54,7 @@ INLINE_ANCHOR_MAX_LINES = 300
 MODELS_CACHE_TTL_SEC = 86400.0
 NEW_MODELS_SEEN_TTL_SEC = 86400.0
 VALID_MODES = {"auto", "off"}
+VALID_PLAN_MODES = {"off", "major", "strict"}
 GEMINI_WEB_ENGINES = ("gemini_web", "gemini_web_2")
 VALID_ENGINES = {"codex", "agy", "gemini_web", "gemini_web_2", "copilot_web"}
 ENGINE_LABELS: dict[str, str] = {
@@ -141,6 +142,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebPort": DEFAULT_GEMINI_WEB_PORT,
     "geminiWebProfileDir": "",
     "geminiWeb2Enabled": False,
+    "geminiWeb2WindowMode": "secondary_desktop",
     "hostQuotaEnabled": True,
     "hostChatSyncEnabled": False,
     "geminiWeb2Port": DEFAULT_GEMINI_WEB2_PORT,
@@ -153,6 +155,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "promptHygiene": False,
     "injectRepoMap": True,
     "gitAutoCommit": False,
+    "planMode": "off",
     "maxAutoRetryRounds": "2",
 }
 

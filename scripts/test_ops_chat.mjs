@@ -1569,9 +1569,9 @@ test("HUD refreshSections sends ifNoneMatch and short-circuits unchanged 304 bat
   assert.equal(approvalCount, 1);
 });
 
-test("HUD state push uses unified 180ms debounced pollLoop with ifNoneMatch 304 and 60s fallback", async () => {
+test("HUD state push uses unified 180ms debounced pollLoop with ifNoneMatch 304 and 30s fallback", async () => {
   const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
-  assert.match(hud, /setInterval\(\(\) => \{\s*refreshVisible\(\);\s*\}, 60000\);/);
+  assert.match(hud, /setInterval\(\(\) => \{\s*refreshVisible\(\);\s*\}, 30000\);/);
   assert.doesNotMatch(hud, /function applyHudDelta\(/);
 
   const start = hud.indexOf("  let _pollInFlight = null;");

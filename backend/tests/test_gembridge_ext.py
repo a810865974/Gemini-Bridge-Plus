@@ -6227,117 +6227,127 @@ class TestGemBridgeExt(unittest.TestCase):
             watcher.poll_once()
             self.assertEqual(len(events), 4)
             watcher.stop()
-
-            eval_calls: list[tuple[str, str]] = []
-            done_push = threading.Event()
-
-            def make_win(name: str, delay: float = 0.0):
-                def _eval(js: str):
-                    if delay:
-                        time.sleep(delay)
-                    eval_calls.append((name, js))
-                    if name == "archive":
-                        done_push.set()
-                return SimpleNamespace(evaluate_js=_eval)
-
-            main_w = make_win("main", delay=0.12)
-            detail_hidden_w = make_win("detail_hidden")
-            archive_w = make_win("archive")
-            detail_holder = {"window": detail_hidden_w, "visible": False}
-            archive_holder = {"window": archive_w, "visible": True}
-
-            def _targets():
-                out = [main_w]
-                if detail_holder["visible"]:
-                    out.append(detail_holder["window"])
-                if archive_holder["visible"]:
-                    out.append(archive_holder["window"])
-                return out
-
-            coalescer = StateBroadcastCoalescer(_targets)
-            try:
-                t_sub = time.monotonic()
-                coalescer.submit({"reason": "quota", "engine": "codex"})
-                coalescer.submit({"reason": "state"})
-                submit_elapsed = time.monotonic() - t_sub
-                self.assertLess(submit_elapsed, 0.05)
-                self.assertTrue(done_push.wait(timeout=2.0))
-            finally:
-                coalescer.stop()
-            pushed_names = [name for name, _ in eval_calls]
-            self.assertIn("main", pushed_names)
-            self.assertIn("archive", pushed_names)
-            self.assertNotIn("detail_hidden", pushed_names)
-            self.assertTrue(any('"reason": "quota"' in js and "__gbRefreshArchive" in js for _, js in eval_calls))
-
-            # 3. HUD batch & ops.groups omit 16KB/24KB heavy previews while ops.detail retains them
-            with store.tx() as db:
-                store.event(
-                    db, None, "owner", "demo", "agent_delegate", "succeeded",
-                    "Codex 改码",
-                    call={"job_id": "me_1700000088888_abcd12", "started": 1700000088.0,
-                          "chat_path": "/app/chat-b23", "chat_title": "性能优化",
-                          "turn_id": "turn-b23-1", "turn_prompt": "优化 HUD 载荷"},
-                )
-            with patch("gemini_bridge.native_host.health", return_value=("host", False)):
-                batch_data = hub_bridge.handle_native_op("hud.batch", {"lang": "zh-CN"}, state)
-                list_card = batch_data["ops"]["items"][0]
-                list_step = list_card["steps"][0]
-                self.assertNotIn("promptPreview", list_step)
-                self.assertNotIn("responsePreview", list_step)
-
-                detail_data = hub_bridge.handle_native_op("ops.detail", {"groupId": list_card["id"], "lang": "zh-CN"}, state)
-            detail_step = detail_data["card"]["steps"][0]
-            self.assertEqual(len(detail_step["promptPreview"]), 16000)
-            self.assertEqual(len(detail_step["responsePreview"]), 24000)
-
-            # 4. Card status retry recovery + failed card checkpoint files retained in _hud_ai_turns
-            retry_grouped = build_ops_groups(
-                [],
-                [
-                    {
-                        "id": "101", "action": "apply_patch", "status": "failed", "projectId": "demo",
-                        "connectionId": "owner", "chatId": "c1", "turnId": "t_retry", "turnPrompt": "修复行号偏移",
-                        "summary": "修改文件 · E:\\proj\\foo.py", "createdAt": "2026-12-13T10:00:01Z",
-                    },
-                    {
-                        "id": "102", "action": "apply_patch", "status": "succeeded", "projectId": "demo",
-                        "connectionId": "owner", "chatId": "c1", "turnId": "t_retry", "turnPrompt": "修复行号偏移",
-                        "summary": "修改文件 · E:\\proj\\foo.py", "createdAt": "2026-12-13T10:00:03Z",
-                    },
-                ],
+            self._assert_batch23_coalescer_and_previews(
+                state, store, proj, StateBroadcastCoalescer, hub_bridge, build_ops_groups, CheckpointStore,
             )
-            retry_card = retry_grouped["items"][0]
-            self.assertFalse(retry_card["hasError"])
-            self.assertTrue(retry_card.get("recoveredError"))
-            self.assertEqual(retry_card["status"], "completed")
 
-            cp_file = proj / "landed_before_fail.py"
-            cp_file.write_text("v = 1\n", encoding="utf-8")
-            cp_store = CheckpointStore(state / "checkpoints")
-            cp_id = cp_store.capture(
-                [cp_file], action="apply_patch", project="demo", chat_id="chat-partial", turn_id="t_partial_fail",
+    def _assert_batch23_coalescer_and_previews(
+        self, state, store, proj, StateBroadcastCoalescer, hub_bridge, build_ops_groups, CheckpointStore,
+    ):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        eval_calls: list[tuple[str, str]] = []
+        done_push = threading.Event()
+
+        def make_win(name: str, delay: float = 0.0):
+            def _eval(js: str):
+                if delay:
+                    time.sleep(delay)
+                eval_calls.append((name, js))
+                if len({n for n, _ in eval_calls}) >= 2:
+                    done_push.set()
+            return SimpleNamespace(evaluate_js=_eval)
+
+        main_w = make_win("main", delay=0.12)
+        detail_hidden_w = make_win("detail_hidden")
+        archive_w = make_win("archive")
+        detail_holder = {"window": detail_hidden_w, "visible": False}
+        archive_holder = {"window": archive_w, "visible": True}
+
+        def _targets():
+            out = [main_w]
+            if detail_holder["visible"]:
+                out.append(detail_holder["window"])
+            if archive_holder["visible"]:
+                out.append(archive_holder["window"])
+            return out
+
+        coalescer = StateBroadcastCoalescer(_targets)
+        try:
+            t_sub = time.monotonic()
+            coalescer.submit({"reason": "quota", "engine": "codex"})
+            coalescer.submit({"reason": "state"})
+            submit_elapsed = time.monotonic() - t_sub
+            self.assertLess(submit_elapsed, 0.05)
+            self.assertTrue(done_push.wait(timeout=2.0))
+        finally:
+            coalescer.stop()
+        pushed_names = [name for name, _ in eval_calls]
+        self.assertIn("main", pushed_names)
+        self.assertIn("archive", pushed_names)
+        self.assertNotIn("detail_hidden", pushed_names)
+        self.assertTrue(any('"reason": "quota"' in js and "__gbRefreshArchive" in js for _, js in eval_calls))
+
+        # 3. HUD batch & ops.groups omit 16KB/24KB heavy previews while ops.detail retains them
+        with store.tx() as db:
+            store.event(
+                db, None, "owner", "demo", "agent_delegate", "succeeded",
+                "Codex 改码",
+                call={"job_id": "me_1700000088888_abcd12", "started": 1700000088.0,
+                      "chat_path": "/app/chat-b23", "chat_title": "性能优化",
+                      "turn_id": "turn-b23-1", "turn_prompt": "优化 HUD 载荷"},
             )
-            self.assertIsNotNone(cp_id)
-            cp_file.write_text("v = 2\n", encoding="utf-8")
+        with patch("gemini_bridge.native_host.health", return_value=("host", False)):
+            batch_data = hub_bridge.handle_native_op("hud.batch", {"lang": "zh-CN"}, state)
+            list_card = batch_data["ops"]["items"][0]
+            list_step = list_card["steps"][0]
+            self.assertNotIn("promptPreview", list_step)
+            self.assertNotIn("responsePreview", list_step)
 
-            with store.tx() as db:
-                store.event(
-                    db, None, "owner", "demo", "apply_patch", "succeeded",
-                    f"修改文件 · {cp_file}",
-                    chat_id="chat-partial", chat_title="部分失败测试", turn_id="t_partial_fail", turn_prompt="修改并跑单测",
-                )
-                store.event(
-                    db, None, "owner", "demo", "run_command", "failed",
-                    f"pytest · {proj}",
-                    chat_id="chat-partial", chat_title="部分失败测试", turn_id="t_partial_fail", turn_prompt="修改并跑单测",
-                )
-            with patch("gemini_bridge.native_host.health", return_value=("host", False)):
-                all_cards, by_job, links = hub_bridge._hud_ai_cards(state, "zh-CN")
-            ai_cards = [c for c in all_cards if c.get("turnId") == "t_partial_fail"]
-            self.assertEqual(ai_cards[0]["status"], "failed")
-            evidence_blocks, _ = hub_bridge._hud_ai_turns(ai_cards, by_job, links, scope="card")
-            self.assertIn("landed_before_fail.py", "\n".join(evidence_blocks))
+            detail_data = hub_bridge.handle_native_op("ops.detail", {"groupId": list_card["id"], "lang": "zh-CN"}, state)
+        detail_step = detail_data["card"]["steps"][0]
+        self.assertEqual(len(detail_step["promptPreview"]), 16000)
+        self.assertEqual(len(detail_step["responsePreview"]), 24000)
+
+        # 4. Card status retry recovery + failed card checkpoint files retained in _hud_ai_turns
+        retry_grouped = build_ops_groups(
+            [],
+            [
+                {
+                    "id": "101", "action": "apply_patch", "status": "failed", "projectId": "demo",
+                    "connectionId": "owner", "chatId": "c1", "turnId": "t_retry", "turnPrompt": "修复行号偏移",
+                    "summary": "修改文件 · E:\\proj\\foo.py", "createdAt": "2026-12-13T10:00:01Z",
+                },
+                {
+                    "id": "102", "action": "apply_patch", "status": "succeeded", "projectId": "demo",
+                    "connectionId": "owner", "chatId": "c1", "turnId": "t_retry", "turnPrompt": "修复行号偏移",
+                    "summary": "修改文件 · E:\\proj\\foo.py", "createdAt": "2026-12-13T10:00:03Z",
+                },
+            ],
+        )
+        retry_card = retry_grouped["items"][0]
+        self.assertFalse(retry_card["hasError"])
+        self.assertTrue(retry_card.get("recoveredError"))
+        self.assertEqual(retry_card["status"], "completed")
+
+        cp_file = proj / "landed_before_fail.py"
+        cp_file.write_text("v = 1\n", encoding="utf-8")
+        cp_store = CheckpointStore(state / "checkpoints")
+        cp_id = cp_store.capture(
+            [cp_file], action="apply_patch", project="demo", chat_id="chat-partial", turn_id="t_partial_fail",
+        )
+        self.assertIsNotNone(cp_id)
+        cp_file.write_text("v = 2\n", encoding="utf-8")
+
+        with store.tx() as db:
+            store.event(
+                db, None, "owner", "demo", "apply_patch", "succeeded",
+                f"修改文件 · {cp_file}",
+                chat_id="chat-partial", chat_title="部分失败测试", turn_id="t_partial_fail", turn_prompt="修改并跑单测",
+            )
+            store.event(
+                db, None, "owner", "demo", "run_command", "failed",
+                f"pytest · {proj}",
+                chat_id="chat-partial", chat_title="部分失败测试", turn_id="t_partial_fail", turn_prompt="修改并跑单测",
+            )
+        with patch("gemini_bridge.native_host.health", return_value=("host", False)):
+            all_cards, by_job, links = hub_bridge._hud_ai_cards(state, "zh-CN")
+        ai_cards = [c for c in all_cards if c.get("turnId") == "t_partial_fail"]
+        self.assertEqual(ai_cards[0]["status"], "failed")
+        evidence_blocks, _ = hub_bridge._hud_ai_turns(ai_cards, by_job, links, scope="card")
+        self.assertIn("landed_before_fail.py", "\n".join(evidence_blocks))
 
     def test_gemini_web_ops_binding_changed_files(self):
         from datetime import datetime, timezone

@@ -130,6 +130,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebModelPolicy": web_model or "auto",
         "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", GEMINI_WEB_EFFORT_POLICIES),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground", "secondary_desktop"}),
+        "geminiWeb2WindowMode": _web_choice("geminiWeb2WindowMode", {"minimized", "foreground", "secondary_desktop"}),
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
         "geminiWebMaxTabs": _web_int("geminiWebMaxTabs", 1, 4),
         "geminiWebClosedLoopReview": normalize_closed_loop_review_mode(
@@ -149,6 +150,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "promptHygiene": _bool("promptHygiene"),
         "injectRepoMap": _bool("injectRepoMap"),
         "gitAutoCommit": _bool("gitAutoCommit"),
+        "planMode": _web_choice("planMode", VALID_PLAN_MODES),
         "maxAutoRetryRounds": max_auto_retry,
     }
 

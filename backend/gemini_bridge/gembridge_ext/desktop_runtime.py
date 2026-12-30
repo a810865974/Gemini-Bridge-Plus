@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from typing import Any, Callable
 
@@ -27,6 +28,8 @@ class DesktopRuntime:
         self._detail_hide_seq: int = 0
         self._archive_window: Any = None
         self._archive_visible: bool = False
+        self._plan_window: Any = None
+        self._plan_visible: bool = False
         self._pill_window: Any = None
         self._tray_icon: Any = None
         self._watcher: Any = None
@@ -153,6 +156,30 @@ class DesktopRuntime:
             return bool(self._archive_window is not None and self._archive_visible)
 
     @property
+    def plan_window(self) -> Any:
+        with self._lock:
+            return self._plan_window
+
+    @property
+    def plan_visible(self) -> bool:
+        with self._lock:
+            return self._plan_visible
+
+    def set_plan_window(self, window: Any, *, visible: bool | None = None) -> None:
+        with self._lock:
+            self._plan_window = window
+            if visible is not None:
+                self._plan_visible = bool(visible)
+
+    def set_plan_visible(self, visible: bool) -> None:
+        with self._lock:
+            self._plan_visible = bool(visible)
+
+    def is_plan_open(self) -> bool:
+        with self._lock:
+            return bool(self._plan_window is not None and self._plan_visible)
+
+    @property
     def pill_window(self) -> Any:
         with self._lock:
             return self._pill_window
@@ -186,17 +213,22 @@ class DesktopRuntime:
             main_w = self._main_window
             detail_w = self._detail_window
             archive_w = self._archive_window
+            plan_w = self._plan_window
         hwnds = (
             self.resolve_hwnd(main_w),
             self.resolve_hwnd(detail_w),
             self.resolve_hwnd(archive_w),
+            self.resolve_hwnd(plan_w),
             self.get_pill_hwnd(),
         )
         return {h for h in hwnds if h}
 
     def secondary_windows(self) -> tuple[Any, ...]:
         with self._lock:
-            return tuple(w for w in (self._archive_window, self._detail_window, self._hud_window) if w is not None)
+            return tuple(
+                w for w in (self._plan_window, self._archive_window, self._detail_window, self._hud_window)
+                if w is not None
+            )
 
     @property
     def tray_icon(self) -> Any:
@@ -260,4 +292,100 @@ class DesktopRuntime:
                 targets.append(self._detail_window)
             if self._archive_window is not None and self._archive_visible:
                 targets.append(self._archive_window)
+            if self._plan_window is not None and self._plan_visible:
+                targets.append(self._plan_window)
             return targets
+
+
+def open_archive_window(
+    webview: Any,
+    assets: Any,
+    api: Any,
+    runtime: DesktopRuntime,
+    exiting: threading.Event,
+    lock: threading.Lock,
+    title: str,
+) -> dict[str, Any]:
+    with lock:
+        with runtime.lock:
+            aw = runtime.archive_window
+        if aw is not None:
+            try:
+                aw.show()
+                aw.restore()
+                runtime.set_archive_visible(True)
+                aw.evaluate_js("window.__gbRefreshArchive && window.__gbRefreshArchive()")
+                return {"ok": True, "created": False}
+            except Exception:
+                runtime.set_archive_window(None, visible=False)
+        aw = webview.create_window(
+            title=title,
+            url=assets.archive_viewer_url,
+            js_api=api,
+            width=940,
+            height=640,
+            min_size=(700, 460),
+            resizable=True,
+        )
+
+        def _on_archive_closing() -> bool:
+            runtime.set_archive_visible(False)
+            if not exiting.is_set():
+                try:
+                    aw.hide()
+                except Exception:
+                    pass
+                return False
+            return True
+
+        aw.events.closing += _on_archive_closing
+        runtime.set_archive_window(aw, visible=True)
+        return {"ok": True, "created": True}
+
+
+def open_plan_window(
+    webview: Any,
+    assets: Any,
+    api: Any,
+    runtime: DesktopRuntime,
+    exiting: threading.Event,
+    lock: threading.Lock,
+    title: str,
+    plan_id: str = "",
+) -> dict[str, Any]:
+    pid = str(plan_id or "")
+    with lock:
+        with runtime.lock:
+            pw = runtime.plan_window
+        if pw is not None:
+            try:
+                pw.show()
+                pw.restore()
+                runtime.set_plan_visible(True)
+                pw.evaluate_js(f"window.__gbOpenPlanDetail && window.__gbOpenPlanDetail({json.dumps(pid)})")
+                return {"ok": True, "created": False}
+            except Exception:
+                runtime.set_plan_window(None, visible=False)
+        pw = webview.create_window(
+            title=title,
+            url=assets.plan_detail_url(pid),
+            js_api=api,
+            width=780,
+            height=640,
+            min_size=(620, 480),
+            resizable=True,
+        )
+
+        def _on_plan_closing() -> bool:
+            runtime.set_plan_visible(False)
+            if not exiting.is_set():
+                try:
+                    pw.hide()
+                except Exception:
+                    pass
+                return False
+            return True
+
+        pw.events.closing += _on_plan_closing
+        runtime.set_plan_window(pw, visible=True)
+        return {"ok": True, "created": True}

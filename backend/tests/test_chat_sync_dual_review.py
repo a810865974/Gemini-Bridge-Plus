@@ -177,11 +177,12 @@ class ChatSyncDualReviewTests(unittest.TestCase):
 
             sess = AsyncMock()
             sess.eval.side_effect = fake_eval
+            async def _run_s1(_port, _url, fn, **_kw):
+                return await fn(sess)
+
             with (
                 patch.object(scheduler, "_wake"),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "tab1", "webSocketDebuggerUrl": "ws1"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_s1),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 scheduler.enqueue_card_sync(base, chat_id=cid, card_id="ops_20", manual=True, load_older=True)
@@ -236,11 +237,12 @@ class ChatSyncDualReviewTests(unittest.TestCase):
 
             sess = AsyncMock()
             sess.eval.side_effect = fake_eval
+            async def _run_s2(_port, _url, fn, **_kw):
+                return await fn(sess)
+
             with (
                 patch.object(scheduler, "_wake"),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "tab2", "webSocketDebuggerUrl": "ws2"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_s2),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 res = asyncio.run(host_chat_sync.sync_host_chat_once(
@@ -423,80 +425,103 @@ class ChatSyncDualReviewTests(unittest.TestCase):
         self.assertEqual(card["id"], "ops_16009")
         self.assertEqual([s["id"] for s in card["steps"]], ["16010", "16009"])
 
-    def test_live_tab_partial_hit_survives_bg_fallback_timeout_and_merges_on_bg_success(self) -> None:
+    def test_single_tab_partial_hit_reloads_in_place_and_preserves_first_pass(self) -> None:
         from gemini_bridge.gembridge_ext import chat_turn_jobs as turn_jobs
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
 
-            # 1. Live tab hits RID B (missing RID A); background tab fallback for A times out -> B settles done, only A errors.
+            # 1. First pass hits RID B (missing RID A); in-place Page.reload fails -> B still settles done, only A retries.
             cid1 = "chat_live_partial_to"
             url1 = f"https://gemini.google.com/u/0/app/{cid1}"
             rid_a, rid_b = "aa55000000000001", "aa55000000000002"
             with patch.object(scheduler, "_wake"):
                 scheduler.enqueue_card_sync(base, chat_id=cid1, target_turn_id=rid_a, settled=True)
                 scheduler.enqueue_card_sync(base, chat_id=cid1, target_turn_id=rid_b, settled=True)
-            live_sess = AsyncMock()
-            live_sess.eval.return_value = {
-                "url": url1, "title": "LivePartial", "hydrated": True, "at_top": True,
-                "turns": [{"rid": rid_b, "user_text": "qb", "assistant_text": "ab", "turn_status": "settled", "responseIndex": 0}],
-            }
+            sess1 = AsyncMock()
+            reloaded1 = {"n": 0}
+
+            async def _eval1(_expr, **_kw):
+                if reloaded1["n"] > 0:
+                    raise TimeoutError("reload_timeout")
+                return {
+                    "url": url1, "title": "SinglePartial", "hydrated": True, "at_top": True,
+                    "turns": [{"rid": rid_b, "user_text": "qb", "assistant_text": "ab", "turn_status": "settled", "responseIndex": 0}],
+                }
+
+            async def _send1(method, params=None, **_kw):
+                if method == "Page.reload":
+                    reloaded1["n"] += 1
+                return {}
+
+            sess1.eval.side_effect = _eval1
+            sess1.send.side_effect = _send1
+
+            async def _run_t1(_port, _url, fn, **_kw):
+                return await fn(sess1)
+
             with (
                 patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_find_live_chat_ws", AsyncMock(return_value="ws://live1")),
-                patch.object(host_chat_sync, "CdpSession", return_value=live_sess),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(side_effect=TimeoutError("bg_tab_timeout"))),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_t1),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
                 patch.object(host_chat_sync.collect, "_FIRST_RENDER_TIMEOUT_SEC", 0.05),
             ):
                 self.assertEqual(scheduler.run_due_once(base), 2)
+            self.assertEqual(reloaded1["n"], 1)
             jb = turn_jobs.get_turn_job(base, cid1, rid_b)
             ja = turn_jobs.get_turn_job(base, cid1, rid_a)
             self.assertEqual(jb["status"], "done")
-            self.assertEqual((ja["status"], ja["reason"]), ("retrying", "bg_fallback_timeout"))
+            self.assertEqual((ja["status"], ja["reason"]), ("retrying", "target_rid_not_visible"))
             with closing(sqlite3.connect(base / "chat_transcripts.sqlite3")) as conn:
                 saved_rids = [r[0] for r in conn.execute("SELECT rid FROM chat_turns WHERE chat_id=?", (cid1,)).fetchall()]
             self.assertEqual(saved_rids, [rid_b])
 
-            # 2. When background fallback succeeds for missing A, merged results settle BOTH A and B cleanly.
+            # 2. When in-place Page.reload recovers missing A, BOTH A and B settle cleanly in one tab.
             cid2 = "chat_live_partial_ok"
             url2 = f"https://gemini.google.com/u/0/app/{cid2}"
             rid_a2, rid_b2 = "aa55000000000011", "aa55000000000012"
             with patch.object(scheduler, "_wake"):
                 scheduler.enqueue_card_sync(base, chat_id=cid2, target_turn_id=rid_a2, settled=True)
                 scheduler.enqueue_card_sync(base, chat_id=cid2, target_turn_id=rid_b2, settled=True)
-            live_sess2 = AsyncMock()
-            live_sess2.eval.return_value = {
-                "url": url2, "title": "LiveMerge", "hydrated": True, "at_top": True,
-                "turns": [{"rid": rid_b2, "user_text": "qb2", "assistant_text": "ab2", "turn_status": "settled", "responseIndex": 0}],
-            }
-            bg_sess2 = AsyncMock()
-            bg_sess2.eval.return_value = {
-                "url": url2, "title": "LiveMerge", "hydrated": True, "at_top": True,
-                "turns": [{"rid": rid_a2, "user_text": "qa2", "assistant_text": "aa2", "turn_status": "settled", "responseIndex": 0}],
-            }
+            sess2 = AsyncMock()
+            reloaded2 = {"n": 0}
+
+            async def _eval2(_expr, **_kw):
+                turns = [{"rid": rid_b2, "user_text": "qb2", "assistant_text": "ab2", "turn_status": "settled", "responseIndex": 1}]
+                if reloaded2["n"] > 0:
+                    turns.insert(0, {"rid": rid_a2, "user_text": "qa2", "assistant_text": "aa2", "turn_status": "settled", "responseIndex": 0})
+                return {"url": url2, "title": "SingleReloadOk", "hydrated": True, "at_top": True, "turns": turns}
+
+            async def _send2(method, params=None, **_kw):
+                if method == "Page.reload":
+                    reloaded2["n"] += 1
+                return {}
+
+            sess2.eval.side_effect = _eval2
+            sess2.send.side_effect = _send2
+
+            async def _run_t2(_port, _url, fn, **_kw):
+                return await fn(sess2)
+
             with (
                 patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_find_live_chat_ws", AsyncMock(return_value="ws://live2")),
-                patch.object(host_chat_sync, "CdpSession", side_effect=[live_sess2, bg_sess2]),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "bg2", "webSocketDebuggerUrl": "ws://bg2"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_t2),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
                 patch.object(host_chat_sync.collect, "_FIRST_RENDER_TIMEOUT_SEC", 0.05),
             ):
                 self.assertEqual(scheduler.run_due_once(base), 2)
+            self.assertEqual(reloaded2["n"], 1)
             self.assertEqual(turn_jobs.get_turn_job(base, cid2, rid_a2)["status"], "done")
             self.assertEqual(turn_jobs.get_turn_job(base, cid2, rid_b2)["status"], "done")
 
-    def test_live_and_bg_merge_restores_anchor_order_and_blocks_unverified_cross_snapshot_folding(self) -> None:
+    def test_single_tab_dom_order_preserves_tool_and_pure_chat_separation(self) -> None:
         from gemini_bridge.gembridge_ext import chat_turn_jobs as turn_jobs
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
 
-            # 1. With shared anchor M: live has [M, B(pure)], bg has [A(tool ops_80), M] -> restores A -> B, B not swallowed.
             cid_anchor = "chat_anchor_order"
             url_anchor = f"https://gemini.google.com/u/0/app/{cid_anchor}"
             rid_a, rid_m, rid_b = "aa66000000000001", "aa66000000000002", "aa66000000000003"
@@ -507,28 +532,22 @@ class ChatSyncDualReviewTests(unittest.TestCase):
             with patch.object(scheduler, "_wake"):
                 scheduler.enqueue_card_sync(base, chat_id=cid_anchor, card_id="ops_80", target_turn_id=rid_a, settled=True)
                 scheduler.enqueue_card_sync(base, chat_id=cid_anchor, target_turn_id=rid_b, settled=True)
-            live_sess = AsyncMock()
-            live_sess.eval.return_value = {
-                "url": url_anchor, "title": "AnchorOrder", "hydrated": True, "at_top": False,
-                "turns": [
-                    {"rid": rid_m, "user_text": "qm", "assistant_text": "am", "turn_status": "settled", "responseIndex": 0},
-                    {"rid": rid_b, "user_text": "qb", "assistant_text": "ab", "turn_status": "settled", "responseIndex": 1},
-                ],
-            }
-            bg_sess = AsyncMock()
-            bg_sess.eval.return_value = {
-                "url": url_anchor, "title": "AnchorOrder", "hydrated": True, "at_top": True,
+            sess = AsyncMock()
+            sess.eval.return_value = {
+                "url": url_anchor, "title": "SingleOrder", "hydrated": True, "at_top": True,
                 "turns": [
                     {"rid": rid_a, "user_text": "qa", "assistant_text": "aa", "turn_status": "settled", "responseIndex": 0},
                     {"rid": rid_m, "user_text": "qm", "assistant_text": "am", "turn_status": "settled", "responseIndex": 1},
+                    {"rid": rid_b, "user_text": "qb", "assistant_text": "ab", "turn_status": "settled", "responseIndex": 2},
                 ],
             }
+
+            async def _run_tab(_port, _url, fn, **_kw):
+                return await fn(sess)
+
             with (
                 patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_find_live_chat_ws", AsyncMock(return_value="ws://live_a")),
-                patch.object(host_chat_sync, "CdpSession", side_effect=[live_sess, bg_sess]),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "bg_a", "webSocketDebuggerUrl": "ws://bg_a"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_tab),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
                 patch.object(host_chat_sync.collect, "_FIRST_RENDER_TIMEOUT_SEC", 0.05),
             ):
@@ -539,59 +558,6 @@ class ChatSyncDualReviewTests(unittest.TestCase):
             )
             self.assertEqual(turn_jobs.get_turn_job(base, cid_anchor, rid_a)["status"], "done")
             self.assertEqual(turn_jobs.get_turn_job(base, cid_anchor, rid_b)["status"], "done")
-
-            # 2. Without shared anchor: live has [B(pure)], bg has [A(tool ops_81)] -> order unverified, B NOT swallowed into A.
-            cid_no_anchor = "chat_no_anchor_order"
-            url_no_anchor = f"https://gemini.google.com/u/0/app/{cid_no_anchor}"
-            rid_a2, rid_b2 = "aa66000000000011", "aa66000000000012"
-            with closing(sqlite3.connect(base / "control.sqlite3")) as conn:
-                turn_binding.ensure_tables(conn)
-                turn_binding.register_card_seq(conn, chat_id=cid_no_anchor, rid=rid_a2, seq=81)
-                conn.commit()
-            with patch.object(scheduler, "_wake"):
-                scheduler.enqueue_card_sync(base, chat_id=cid_no_anchor, card_id="ops_81", target_turn_id=rid_a2, settled=True)
-                scheduler.enqueue_card_sync(base, chat_id=cid_no_anchor, target_turn_id=rid_b2, settled=True)
-            live_sess2 = AsyncMock()
-            live_sess2.eval.return_value = {
-                "url": url_no_anchor, "title": "NoAnchor", "hydrated": True, "at_top": False,
-                "turns": [{"rid": rid_b2, "user_text": "qb2", "assistant_text": "ab2", "turn_status": "settled", "responseIndex": 0}],
-            }
-            bg_sess2 = AsyncMock()
-            bg_sess2.eval.return_value = {
-                "url": url_no_anchor, "title": "NoAnchor", "hydrated": True, "at_top": True,
-                "turns": [{"rid": rid_a2, "user_text": "qa2", "assistant_text": "aa2", "turn_status": "settled", "responseIndex": 0}],
-            }
-            with (
-                patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_find_live_chat_ws", AsyncMock(return_value="ws://live_b")),
-                patch.object(host_chat_sync, "CdpSession", side_effect=[live_sess2, bg_sess2]),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "bg_b", "webSocketDebuggerUrl": "ws://bg_b"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "_trigger_chat_summary_async"),
-                patch.object(host_chat_sync.collect, "_FIRST_RENDER_TIMEOUT_SEC", 0.05),
-            ):
-                self.assertEqual(scheduler.run_due_once(base), 2)
-            self.assertEqual(
-                [t["rid"] for t in transcripts.list_turns_for_card(base, task_group_id="ops_81", chat_id=cid_no_anchor)],
-                [rid_a2],
-            )
-            self.assertEqual(turn_jobs.get_turn_job(base, cid_no_anchor, rid_a2)["status"], "done")
-            self.assertEqual(turn_jobs.get_turn_job(base, cid_no_anchor, rid_b2)["status"], "done")
-
-            # 3. Direct unit check: shared anchors restore A -> B; conflicting anchors mark order_verified=False.
-            merged_ok, meta_ok = host_chat_sync._merge_live_and_bg_results(
-                base, cid_anchor,
-                [{"rid": rid_b, "user_text": "qb", "assistant_text": "ab"}], {"dom_rid_order": [rid_m, rid_b]},
-                [{"rid": rid_a, "user_text": "qa", "assistant_text": "aa"}], {"dom_rid_order": [rid_a, rid_m]},
-            )
-            self.assertTrue(meta_ok["order_verified"])
-            self.assertEqual([t["rid"] for t in merged_ok], [rid_a, rid_b])
-            _, meta_conflict = host_chat_sync._merge_live_and_bg_results(
-                base, cid_anchor,
-                [{"rid": rid_b, "user_text": "qb", "assistant_text": "ab"}], {"dom_rid_order": [rid_m, rid_a, rid_b]},
-                [{"rid": rid_a, "user_text": "qa", "assistant_text": "aa"}], {"dom_rid_order": [rid_a, rid_m]},
-            )
-            self.assertFalse(meta_conflict["order_verified"])
 
     def test_candidate_switch_replaces_body_summary_assistant_media_and_rejects_stale_explicit_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -678,33 +644,21 @@ class ChatSyncDualReviewTests(unittest.TestCase):
             base = Path(tmp).resolve()
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
             cid = "chat_unverified_late_bind"
-            url = f"https://gemini.google.com/u/0/app/{cid}"
             rid_b, rid_a = "aa88000000000001", "aa88000000000002"
-            with patch.object(scheduler, "_wake"):
-                scheduler.enqueue_card_sync(base, chat_id=cid, target_turn_id=rid_b, settled=True)
-                scheduler.enqueue_card_sync(base, chat_id=cid, target_turn_id=rid_a, settled=True)
-            live_sess = AsyncMock()
-            live_sess.eval.return_value = {
-                "url": url, "title": "UnverifiedPersist", "hydrated": True, "at_top": False,
-                "turns": [{"rid": rid_b, "user_text": "qb", "assistant_text": "ab", "turn_status": "settled", "responseIndex": 0}],
-            }
-            bg_sess = AsyncMock()
-            bg_sess.eval.return_value = {
-                "url": url, "title": "UnverifiedPersist", "hydrated": True, "at_top": True,
-                "turns": [{"rid": rid_a, "user_text": "qa", "assistant_text": "aa", "turn_status": "settled", "responseIndex": 0}],
-            }
-            with (
-                patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_find_live_chat_ws", AsyncMock(return_value="ws://live_uv")),
-                patch.object(host_chat_sync, "CdpSession", side_effect=[live_sess, bg_sess]),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "bg_uv", "webSocketDebuggerUrl": "ws://bg_uv"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "_trigger_chat_summary_async"),
-                patch.object(host_chat_sync.collect, "_FIRST_RENDER_TIMEOUT_SEC", 0.05),
-            ):
-                self.assertEqual(scheduler.run_due_once(base), 2)
+            transcripts.upsert_turns(
+                base, chat_id=cid, chat_title="UnverifiedPersist",
+                turns=[
+                    {"rid": rid_b, "user_text": "qb", "assistant_text": "ab", "order_verified": 0},
+                    {"rid": rid_a, "user_text": "qa", "assistant_text": "aa", "order_verified": 0},
+                ],
+            )
             with closing(sqlite3.connect(base / "chat_transcripts.sqlite3")) as conn:
                 ov_before = dict(conn.execute("SELECT rid, order_verified FROM chat_turns WHERE chat_id=?", (cid,)).fetchall())
+                conn.execute(
+                    "INSERT INTO turn_sync_jobs(chat_id, rid, card_id, status, revision, updated_ts) VALUES(?, ?, '', 'done', 1, 100.0)",
+                    (cid, rid_a),
+                )
+                conn.commit()
             self.assertEqual(ov_before, {rid_b: 0, rid_a: 0})
 
             # Late-binding ops_82 to A via queue_turn_job MUST NOT swallow unverified pure-chat B.
@@ -873,11 +827,6 @@ class ChatSyncDualReviewTests(unittest.TestCase):
                 ext_rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT rid, created_ts, order_verified FROM chat_turns WHERE chat_id=?", (cid_ext,)).fetchall()}
             self.assertLess(ext_rows[r_a][0], ext_rows[r_b][0])
             self.assertLess(ext_rows[r_b][0], ext_rows[r_c][0])
-
-            # 5. Cross-tab merge flags ambiguous_gap whenever BOTH sides have unique DOM RIDs between shared anchors.
-            rx, ry = "aa77000000000021", "aa77000000000022"
-            _, ok_gap = host_chat_sync._merge_verified_rid_order([rx, r_a, ry], [rx, r_b, ry], {rx}, {ry})
-            self.assertFalse(ok_gap)
 
 
 if __name__ == "__main__":

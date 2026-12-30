@@ -232,7 +232,7 @@ class TestBatchBFrontendStaticAssertions(unittest.TestCase):
             'data-me-test="copilot_web"',
             'id="me-gw2-enabled"',
             'id="me-gw2-state-pill"',
-            'id="btn-me-gw2-show"',
+            'id="btn-me-gw2-window-toggle"',
             'id="me-gw-window-mode"',
             'id="me-gw-port"',
             'id="me-gw2-port"',

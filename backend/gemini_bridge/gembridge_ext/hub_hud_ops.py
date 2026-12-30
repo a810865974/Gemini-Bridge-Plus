@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, project_memory_distiller, task_progress
+from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, plan_store, project_memory_distiller, task_progress
 from .chat_sync_scheduler import resume_pending
 from .chat_transcripts import get_chat_revision
 from .hub_chat_ops import _annotate_chat_catch_up, _detail_chat_payload, _handle_detail_chat_action
@@ -116,6 +116,18 @@ _HUD_STATE_VER_CACHE: dict[
     tuple[str, int], tuple[int, float | None, tuple[Any, ...], tuple[Any, ...], str]
 ] = {}
 _HUD_STATE_VER_CACHE_MAX = 64
+_CHAT_REV_ERR_LOCK = threading.Lock()
+_CHAT_REV_ERR_SEQ = 0
+
+
+def _next_err_ns() -> int:
+    global _CHAT_REV_ERR_SEQ
+    now_ns = time.monotonic_ns()
+    with _CHAT_REV_ERR_LOCK:
+        if now_ns <= _CHAT_REV_ERR_SEQ:
+            now_ns = _CHAT_REV_ERR_SEQ + 1
+        _CHAT_REV_ERR_SEQ = now_ns
+        return now_ns
 
 def read_sqlite_data_version(conn) -> int:
     """Read SQLite PRAGMA data_version as a lightweight cross-connection mutation counter."""
@@ -216,9 +228,12 @@ def _hud_state_version(
 
     live_jobs_sig = _live_jobs_state_sig(directory, get_multi_engine_manager)
 
+    chat_rev = _hud_read(get_chat_revision, directory)
+    chat_rev_sig: Any = chat_rev if chat_rev is not None else ("err", _next_err_ns())
     file_sigs = [
-        ("chat_revision", _hud_read(get_chat_revision, directory) or 0),
+        ("chat_revision", chat_rev_sig),
         ("live_files_rev", _hud_read(live_file_index.files_rev) or 0),
+        ("plan_project", str(request.get("projectId") or "").strip()),
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),
@@ -718,11 +733,13 @@ def hud_batch(
         ops = _hud_read(read_batch_ops)
         if include_timeline:
             timeline = _hud_read(read_timeline)
+    plan_summary = _hud_read(plan_store.get_plan_summary, directory, str(request.get("projectId") or ""))
     return {
         "dashboard": status,
         "approvals": approvals,
         "ops": ops,
         "timeline": timeline,
+        "planSummary": plan_summary,
         "stateVersion": current_ver,
     }
 

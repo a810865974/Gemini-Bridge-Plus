@@ -262,6 +262,9 @@ def _compile_search_pattern(query: str, *, regex: bool, case_sensitive: bool) ->
         raise ValueError(f"Invalid regular expression: {exc}") from exc
 
 
+compile_search_pattern = _compile_search_pattern
+
+
 def search(projects, project, worktree, mode, query, under, glob, case_sensitive, include_ignored, offset, limit,
            regex=False, group_by_file=False):
     _, _, checkout = projects.select(project, worktree)

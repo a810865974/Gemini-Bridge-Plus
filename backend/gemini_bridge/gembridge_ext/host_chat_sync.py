@@ -1,18 +1,17 @@
-"""Background, focus-free host chat transcript collector coordinator over port 9223 CDP."""
+"""Background, focus-free host chat transcript collector coordinator over port 9223 HostChromeChannel."""
 from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import AsyncExitStack, asynccontextmanager
 import logging
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from . import chat_sync_scheduler, chat_sync_store, host_chat_collect as collect, host_chat_grouping as grouping
 from .chat_dom_extract import compute_load_older_budgets, wait_for_turns
-from .chat_dom_identity import normalize_rid, resolve_turn_identity_key
+from .chat_dom_identity import normalize_rid
 from .chat_transcripts import (
     earliest_card_turn_ts,
     neighbor_card_ts_bounds,
@@ -23,7 +22,8 @@ from .chat_transcripts import (
     sync_card_turn_members,
     upsert_turns,
 )
-from .gemini_web.cdp_client import CdpSession, close_tab, create_tab, list_targets
+from .gemini_web.cdp_client import CdpSession, list_targets
+from .gemini_web.host_channel import get_host_channel
 from .host_chat_media import materialize_canvas_files, materialize_turn_media
 from .multi_engine.common import DEFAULT_GEMINI_WEB2_PORT
 
@@ -40,6 +40,7 @@ _HOST_CHAT_SYNC_HOOK: Callable[[Path, str], Any] | None = None
 _WAIT_ERR_CODES = frozenset({
     "page_not_hydrated", "target_rid_not_visible", "target_rid_streaming", "turn_still_streaming",
 })
+_RELOAD_RETRY_ERRS = frozenset({"page_not_hydrated", "target_rid_not_visible"})
 
 
 def _set_host_chat_sync_hook(hook: Callable[[Path, str], Any] | None) -> None:
@@ -77,10 +78,6 @@ def _slice_new_turns(
     return collect.slice_new_turns(state_dir, turns, anchors, anchor_rids=anchor_rids)
 
 
-async def _find_live_chat_ws(port: int, chat_id: str, timeout_s: float) -> str:
-    return await collect.find_live_chat_ws(port, chat_id, timeout_s, list_targets_fn=list_targets)
-
-
 async def _collect_turns_from_tab(
     sess: CdpSession, state_dir: Path, anchors: set[str], chat_id: str, deadline: float, **kwargs,
 ) -> tuple[list[dict[str, Any]], str, bool]:
@@ -89,23 +86,17 @@ async def _collect_turns_from_tab(
     )
 
 
-async def _try_collect_live_tab(
-    port: int, state_dir: Path, anchors: set[str], chat_id: str, deadline: float, **scope,
-) -> tuple[CdpSession, list[dict[str, Any]], str] | None:
-    return await collect.try_collect_live_tab(
-        port, state_dir, anchors, chat_id, deadline,
-        find_live_ws_fn=_find_live_chat_ws, cdp_session_cls=CdpSession,
-        collect_fn=_collect_turns_from_tab, **scope,
+async def _run_in_host_chat_tab(
+    port: int,
+    url: str,
+    fn: Callable[[CdpSession], Awaitable[Any]],
+    *,
+    cfg: dict[str, Any] | None = None,
+    timeout_s: float = 8.0,
+) -> Any:
+    return await get_host_channel(port).run_with_chat_tab(
+        url, fn, cfg=cfg, auto_launch=True, timeout_s=timeout_s,
     )
-
-
-@asynccontextmanager
-async def _background_tab(port: int, url: str, deadline: float, *, background: bool = True):
-    async with collect.background_tab(
-        port, url, deadline, background=background,
-        create_tab_fn=create_tab, close_tab_fn=close_tab, cdp_session_cls=CdpSession,
-    ) as sess:
-        yield sess
 
 
 async def _summarize_inserted_turns(state_dir: Path, inserted_ids: list[int]) -> None:
@@ -173,7 +164,7 @@ def _turn_attachment_key(base: Path, cid: str, turn: dict[str, Any]) -> str:
     return str(turn.get("_storage_hash") or collect.turn_hash_key(base, turn))
 
 
-async def _save_attachments(base, cid, title, turns, sess, live, port, url, deadline, needs):
+async def _save_attachments(base, cid, title, turns, sess, deadline, needs):
     loop = asyncio.get_running_loop()
     expected = []
     incomplete: dict[str, set[str]] = {}
@@ -218,12 +209,6 @@ async def _save_attachments(base, cid, title, turns, sess, live, port, url, dead
                 work = materialize_turn_media(sess, base, image_turns, now + remaining)
             elif not canvas_turns:
                 continue
-            elif live:
-                work = collect.export_canvas_isolated(
-                    port, url, cid, base, canvas_turns, now + remaining,
-                    background_tab_fn=_background_tab, wait_for_turns_fn=wait_for_turns,
-                    materialize_canvas_fn=materialize_canvas_files,
-                )
             else:
                 work = materialize_canvas_files(sess, base, canvas_turns, now + remaining)
             await asyncio.wait_for(work, remaining)
@@ -333,212 +318,65 @@ def _compute_auto_has_more(turns: list[dict[str, Any]], collect_meta: dict[str, 
     return {gid: (idx == 0 and not found_anchor and not at_top) for idx, gid in enumerate(ordered)}
 
 
-def _dedup_rids(raw: Any) -> list[str]:
-    if not isinstance(raw, (list, tuple)):
-        return []
-    return list(dict.fromkeys(str(item).strip() for item in raw if str(item or "").strip()))
-
-
-def _merge_verified_rid_order(
-    live_order: list[str], bg_order: list[str],
-    live_turn_keys: set[str], bg_turn_keys: set[str],
-) -> tuple[list[str], bool]:
-    """Merge live & bg DOM RID orders strictly via shared anchors; return (order, verified)."""
-    bg_set, live_set = set(bg_order), set(live_order)
-    shared_live = [r for r in live_order if r in bg_set]
-    shared_bg = [r for r in bg_order if r in live_set]
-    if not shared_live or shared_live != shared_bg:
-        return [], False
-    live_pos = {r: i for i, r in enumerate(live_order)}
-    bg_pos = {r: i for i, r in enumerate(bg_order)}
-    merged: list[str] = []
-    seen: set[str] = set()
-    prev_l, prev_b = -1, -1
-    ambiguous_gap = False
-    for anchor in shared_live:
-        cur_l, cur_b = live_pos[anchor], bg_pos[anchor]
-        l_seg = [r for r in live_order[prev_l + 1 : cur_l] if r not in seen]
-        b_seg = [r for r in bg_order[prev_b + 1 : cur_b] if r not in seen]
-        if l_seg and b_seg:
-            ambiguous_gap = True
-        for r in (*b_seg, *l_seg, anchor):
-            if r not in seen:
-                seen.add(r)
-                merged.append(r)
-        prev_l, prev_b = cur_l, cur_b
-    l_tail = [r for r in live_order[prev_l + 1 :] if r not in seen]
-    b_tail = [r for r in bg_order[prev_b + 1 :] if r not in seen]
-    if l_tail and b_tail:
-        ambiguous_gap = True
-    for r in (*b_tail, *l_tail):
-        if r not in seen:
-            seen.add(r)
-            merged.append(r)
-    return merged, not ambiguous_gap
-
-
-def _merge_memberships(
-    state_dir: Path, chat_id: str,
-    first: dict[str, list[dict[str, Any]]],
-    second: dict[str, list[dict[str, Any]]],
-) -> dict[str, list[dict[str, Any]]]:
-    merged = {k: list(v) for k, v in (first or {}).items()}
-    for card, mturns in (second or {}).items():
-        if card not in merged:
-            merged[card] = list(mturns)
-            continue
-        existing = {
-            resolve_turn_identity_key(t, chat_id=chat_id) or collect.turn_hash_key(state_dir, t)
-            for t in merged[card]
-        }
-        for turn in mturns:
-            tk = resolve_turn_identity_key(turn, chat_id=chat_id) or collect.turn_hash_key(state_dir, turn)
-            if not tk or tk not in existing:
-                merged[card].append(turn)
-                if tk:
-                    existing.add(tk)
-    return merged
-
-
-def _assign_auto_memberships(
-    state_dir: Path, chat_id: str, turns: list[dict[str, Any]],
-    collect_meta: dict[str, Any], ownership: dict[str, Any],
-) -> dict[str, list[dict[str, Any]]]:
-    if collect_meta.get("order_verified") is False and collect_meta.get("split_snapshots"):
-        snap_live, snap_bg = collect_meta["split_snapshots"]
-        m_live = grouping.assign_turn_ownership_and_batches(state_dir, chat_id, snap_live, ownership=ownership)
-        m_bg = grouping.assign_turn_ownership_and_batches(state_dir, chat_id, snap_bg, ownership=ownership)
-        return _merge_memberships(state_dir, chat_id, m_live, m_bg)
-    return grouping.assign_turn_ownership_and_batches(state_dir, chat_id, turns, ownership=ownership)
-
-
-def _merge_live_and_bg_results(
-    state_dir: Path, chat_id: str, live_turns: list[dict[str, Any]], live_meta: dict[str, Any],
-    bg_turns: list[dict[str, Any]], bg_meta: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    def _tkey(turn: dict[str, Any]) -> str:
-        return resolve_turn_identity_key(turn, chat_id=chat_id) or collect.turn_hash_key(state_dir, turn)
-
-    turn_by_key: dict[str, dict[str, Any]] = {}
-    keyless: list[dict[str, Any]] = []
-    live_keys: list[str] = []
-    bg_keys: list[str] = []
-    for turn in live_turns:
-        k = _tkey(turn)
-        if not k:
-            keyless.append(turn)
-            continue
-        turn_by_key.setdefault(k, turn)
-        if k not in live_keys:
-            live_keys.append(k)
-    for turn in bg_turns:
-        k = _tkey(turn)
-        if not k:
-            keyless.append(turn)
-            continue
-        turn_by_key.setdefault(k, turn)
-        if k not in bg_keys:
-            bg_keys.append(k)
-
-    live_order = _dedup_rids(live_meta.get("dom_rid_order")) or list(dict.fromkeys(
-        tid for t in live_turns if (tid := resolve_turn_identity_key(t, chat_id=chat_id))
-    ))
-    bg_order = _dedup_rids(bg_meta.get("dom_rid_order")) or list(dict.fromkeys(
-        tid for t in bg_turns if (tid := resolve_turn_identity_key(t, chat_id=chat_id))
-    ))
-    live_key_set, bg_key_set = set(live_keys), set(bg_keys)
-    unified_order, order_verified = _merge_verified_rid_order(live_order, bg_order, live_key_set, bg_key_set)
-    if order_verified and (keyless or not (live_key_set | bg_key_set).issubset(set(unified_order))):
-        order_verified = False
-
-    merged_turns: list[dict[str, Any]] = []
-    emitted: set[str] = set()
-    if order_verified:
-        for r in unified_order:
-            if r in turn_by_key and r not in emitted:
-                emitted.add(r)
-                merged_turns.append(turn_by_key[r])
-    else:
-        for k in (*live_keys, *bg_keys):
-            if k not in emitted:
-                emitted.add(k)
-                merged_turns.append(turn_by_key[k])
-        merged_turns.extend(keyless)
-
-    snap_live = [turn_by_key[k] for k in live_keys] + [t for t in live_turns if not _tkey(t)]
-    snap_bg = [turn_by_key[k] for k in bg_keys] + [t for t in bg_turns if not _tkey(t)]
-    memberships = _merge_memberships(
-        state_dir, chat_id, live_meta.get("memberships") or {}, bg_meta.get("memberships") or {},
-    )
-    has_more = dict(live_meta.get("has_more_history") or {})
-    for card, val in (bg_meta.get("has_more_history") or {}).items():
-        has_more[card] = bool(has_more.get(card) or val)
-    collected_rids = {tid for t in merged_turns if (tid := resolve_turn_identity_key(t, chat_id=chat_id))}
-    per_rid_errors = dict(live_meta.get("per_rid_errors") or {})
-    per_rid_errors.update(bg_meta.get("per_rid_errors") or {})
-    for rid_ok in collected_rids:
-        per_rid_errors.pop(rid_ok, None)
-    merged_meta = dict(live_meta)
-    merged_meta.update(
-        memberships=memberships, has_more_history=has_more, per_rid_errors=per_rid_errors,
-        ownership=live_meta.get("ownership") or bg_meta.get("ownership") or {},
-        order_verified=order_verified,
-        deferred_membership=bool(live_meta.get("deferred_membership") or bg_meta.get("deferred_membership")),
-    )
-    if order_verified:
-        merged_meta["dom_rid_order"] = unified_order
-        merged_meta.pop("split_snapshots", None)
-    else:
-        merged_meta["split_snapshots"] = (snap_live, snap_bg)
-    return merged_turns, merged_meta
-
-
-async def _collect_missing_from_bg(
-    port: int, chat_url: str, state_dir: Path, anchors: set[str], chat_id: str, deadline: float,
-    live_turns: list[dict[str, Any]], live_title: str, collect_meta: dict[str, Any], scope: dict[str, Any],
+async def _collect_with_reload_retry(
+    sess: CdpSession,
+    state_dir: Path,
+    anchors: set[str],
+    chat_id: str,
+    deadline: float,
+    scope: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], str]:
-    live_meta = dict(collect_meta)
-    got_cards = {grouping.turn_display_card(chat_id, t) for t in live_turns}
-    got_rids = {tid for t in live_turns if (tid := resolve_turn_identity_key(t, chat_id=chat_id))}
-    missing_cards = tuple(c for c in (scope.get("cards") or ()) if c and c not in got_cards)
-    missing_target_ids = [
-        t for t in (scope.get("target_ids") or ())
-        if (normalize_rid(t, chat_id=chat_id) or str(t).strip()) not in got_rids
-    ]
-    if not missing_cards and not missing_target_ids:
-        return live_turns, live_title
-    bg_meta: dict[str, Any] = {}
-    bg_scope = {
-        **scope, "targeted": True, "cards": missing_cards, "target_ids": missing_target_ids, "meta": bg_meta,
-    }
+    """Collect from the sole tab; if unhydrated or target turns missing, Page.reload in-place once."""
+    loop = asyncio.get_running_loop()
+    collect_meta: dict[str, Any] = scope["meta"]
+    load_older = bool(scope.get("load_older"))
+    first_turns: list[dict[str, Any]] | None = None
+    first_title = ""
+    first_meta: dict[str, Any] = {}
+    need_reload = False
+
     try:
-        async with _background_tab(port, chat_url, deadline, background=True) as bg_sess:
-            bg_turns, bg_title, _ = await _collect_turns_from_tab(
-                bg_sess, state_dir, anchors, chat_id, deadline, **bg_scope,
-            )
-    except Exception as bg_exc:
-        err_msg = (
-            str(bg_exc) if isinstance(bg_exc, TimeoutError) and str(bg_exc) in _WAIT_ERR_CODES
-            else ("bg_fallback_timeout" if isinstance(bg_exc, TimeoutError) else type(bg_exc).__name__)
+        turns, title, _ = await _collect_turns_from_tab(
+            sess, state_dir, anchors, chat_id, deadline, **scope,
         )
-        bg_errors = dict(bg_meta.get("per_rid_errors") or {})
-        merged_errors = dict(live_meta.get("per_rid_errors") or {})
-        for raw_tid in missing_target_ids:
-            norm_rid = normalize_rid(raw_tid, chat_id=chat_id) or str(raw_tid).strip()
-            if norm_rid and norm_rid not in got_rids:
-                merged_errors[norm_rid] = bg_errors.get(norm_rid) or err_msg
-        for rid_ok in got_rids:
-            merged_errors.pop(rid_ok, None)
-        collect_meta.clear()
-        collect_meta.update(live_meta)
-        collect_meta["per_rid_errors"] = merged_errors
-        return live_turns, live_title
-    merged_turns, merged_meta = _merge_live_and_bg_results(
-        state_dir, chat_id, live_turns, live_meta, bg_turns, bg_meta,
-    )
+        if not load_older and (scope.get("targeted") or scope.get("target_ids")):
+            complete = collect.is_collection_complete(
+                chat_id,
+                turns,
+                targeted=bool(scope.get("targeted")),
+                cards=tuple(scope.get("cards") or ()),
+                target_ids=scope.get("target_ids") or (),
+            )
+            if not complete:
+                first_turns, first_title, first_meta = turns, title, dict(collect_meta)
+                need_reload = True
+        if not need_reload:
+            return turns, title
+    except TimeoutError as exc:
+        if load_older or str(exc) not in _RELOAD_RETRY_ERRS or (deadline - loop.time()) <= 2.5:
+            raise
+        need_reload = True
+
+    if (deadline - loop.time()) <= 2.5:
+        if first_turns is not None:
+            collect_meta.clear()
+            collect_meta.update(first_meta)
+            return first_turns, first_title
+        raise TimeoutError("page_not_hydrated")
+
+    await sess.send("Page.reload", {"ignoreCache": False}, timeout=min(5.0, max(1.0, deadline - loop.time())))
     collect_meta.clear()
-    collect_meta.update(merged_meta)
-    return merged_turns, live_title or bg_title
+    try:
+        turns, title, _ = await _collect_turns_from_tab(
+            sess, state_dir, anchors, chat_id, deadline, **scope,
+        )
+        return turns, title
+    except Exception:
+        if first_turns is not None:
+            collect_meta.clear()
+            collect_meta.update(first_meta)
+            return first_turns, first_title
+        raise
 
 
 async def _sync_post_attachment_states(
@@ -572,8 +410,7 @@ async def _sync_host_chat_impl(
     chat_id: str = "", chat_title: str = "", targeted: bool = False,
     manual: bool = False, load_older: bool = False, jobs=(),
 ) -> dict[str, Any]:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
+    from .multi_engine.config import get_multi_engine_config
 
     target = await asyncio.wait_for(
         _resolve_target_chat(port, chat_id=chat_id, chat_title=chat_title, timeout_s=min(3.0, timeout_s)),
@@ -582,12 +419,13 @@ async def _sync_host_chat_impl(
     if target is None:
         return {"ok": False, "reason": "no_active_chat"}
     chat_id, chat_url, target_title = target
+    effective_timeout = float(timeout_s)
     locate_budget_s = None
     if load_older:
         rec_count = len(await asyncio.to_thread(recorded_card_turns, state_dir, chat_id))
         dyn_total, locate_budget_s = compute_load_older_budgets(rec_count, base_timeout_s=_HARD_TIMEOUT_SEC)
-        if timeout_s == _HARD_TIMEOUT_SEC and dyn_total > timeout_s:
-            deadline = loop.time() + dyn_total
+        if timeout_s == _HARD_TIMEOUT_SEC and dyn_total > effective_timeout:
+            effective_timeout = dyn_total
     targeted = targeted or manual or load_older
     cards = tuple(j["card_id"] for j in jobs) or ((task_group_id,) if task_group_id else ())
     collect_meta: dict[str, Any] = {}
@@ -605,85 +443,73 @@ async def _sync_host_chat_impl(
         if j_rid:
             job_rids.add(j_rid)
             needs.setdefault(j_rid, needs[j["card_id"]])
+    cfg = get_multi_engine_config(state_dir, include_env=False)
+
+    async def _run_in_tab(sess: CdpSession) -> dict[str, Any]:
+        deadline = asyncio.get_running_loop().time() + effective_timeout
+        turns, title = await _collect_with_reload_retry(sess, state_dir, anchors, chat_id, deadline, scope)
+        final_title = target_title or title
+        if not targeted:
+            ownership = await asyncio.to_thread(grouping.load_chat_turn_ownership, state_dir, chat_id)
+            memberships = await asyncio.to_thread(
+                grouping.assign_turn_ownership_and_batches, state_dir, chat_id, turns, ownership=ownership,
+            )
+            has_more_map = _compute_auto_has_more(turns, collect_meta)
+        else:
+            ownership = collect_meta.get("ownership") or {}
+            memberships = collect_meta.get("memberships") or {}
+            has_more_map = dict(collect_meta.get("has_more_history") or {})
+        if load_older and collect_meta.get("no_progress"):
+            phase = collect_meta.get("timeout_phase")
+            err = "load_older_locate_timeout" if phase == "locate" else (
+                "load_older_timeout" if collect_meta.get("timed_out") else "load_older_no_progress"
+            )
+            return {"ok": False, "reason": err, "chat_id": chat_id, "has_more_history": has_more_map}
+        if (targeted or load_older) and turns:
+            await asyncio.to_thread(_stamp_older_timestamps, state_dir, chat_id, turns)
+        verified_dom_order = collect_meta.get("dom_rid_order") or None
+        effective_group_id = turns[-1].get("task_group_id", "") if turns else ""
+        stats = await asyncio.to_thread(
+            upsert_turns, state_dir, chat_id=chat_id, chat_title=final_title,
+            turns=turns, verified_dom_order=verified_dom_order,
+        )
+        if memberships:
+            await asyncio.to_thread(
+                sync_card_turn_members, state_dir, chat_id=chat_id, memberships=memberships,
+                barrier_rids=ownership.get("barrier_rids") or frozenset(),
+                include_prior_pure_chat=(not targeted and not ownership.get("has_pending_bindings")),
+            )
+        attachments = await _save_attachments(state_dir, chat_id, final_title, turns, sess, deadline, needs)
+        await _sync_post_attachment_states(state_dir, chat_id, turns, attachments, has_more_map, needs, job_rids)
+        return {
+            "ok": True,
+            "chat_id": chat_id,
+            "chat_title": final_title,
+            "task_group_id": effective_group_id,
+            "attachments": attachments,
+            "has_more_history": has_more_map,
+            "per_rid_errors": dict(collect_meta.get("per_rid_errors") or {}),
+            "order_verified": True,
+            **stats,
+        }
+
     try:
-        async with AsyncExitStack() as stack:
-            live = None if load_older else await _try_collect_live_tab(port, state_dir, anchors, chat_id, deadline, **scope)
-            if live is not None:
-                sess, turns, title = live
-                stack.push_async_callback(collect.close_session, sess)
-                if (targeted or scope.get("target_ids")) and not collect_meta.get("live_complete", True):
-                    turns, title = await _collect_missing_from_bg(
-                        port, chat_url, state_dir, anchors, chat_id, deadline, turns, title, collect_meta, scope,
-                    )
-            else:
-                collect_meta.clear()
-                sess = await stack.enter_async_context(
-                    _background_tab(port, chat_url, deadline, background=not load_older),
-                )
-                turns, title, _ = await _collect_turns_from_tab(
-                    sess, state_dir, anchors, chat_id, deadline, **scope,
-                )
-            final_title = target_title or title
-            if not targeted:
-                ownership = await asyncio.to_thread(grouping.load_chat_turn_ownership, state_dir, chat_id)
-                memberships = await asyncio.to_thread(
-                    _assign_auto_memberships, state_dir, chat_id, turns, collect_meta, ownership,
-                )
-                has_more_map = _compute_auto_has_more(turns, collect_meta)
-            else:
-                ownership = collect_meta.get("ownership") or {}
-                memberships = collect_meta.get("memberships") or {}
-                has_more_map = dict(collect_meta.get("has_more_history") or {})
-            if load_older and collect_meta.get("no_progress"):
-                phase = collect_meta.get("timeout_phase")
-                err = "load_older_locate_timeout" if phase == "locate" else (
-                    "load_older_timeout" if collect_meta.get("timed_out") else "load_older_no_progress"
-                )
-                return {"ok": False, "reason": err, "chat_id": chat_id, "has_more_history": has_more_map}
-            if (targeted or load_older) and turns:
-                await asyncio.to_thread(_stamp_older_timestamps, state_dir, chat_id, turns)
-            order_ok = collect_meta.get("order_verified") is not False
-            if not order_ok:
-                for turn in turns:
-                    turn["order_verified"] = 0
-            verified_dom_order = (collect_meta.get("dom_rid_order") or None) if order_ok else None
-            effective_group_id = turns[-1].get("task_group_id", "") if turns else ""
-            stats = await asyncio.to_thread(
-                upsert_turns, state_dir, chat_id=chat_id, chat_title=final_title,
-                turns=turns, verified_dom_order=verified_dom_order,
-            )
-            if memberships:
-                await asyncio.to_thread(
-                    sync_card_turn_members, state_dir, chat_id=chat_id, memberships=memberships,
-                    barrier_rids=ownership.get("barrier_rids") or frozenset(),
-                    include_prior_pure_chat=(
-                        not targeted
-                        and not ownership.get("has_pending_bindings")
-                        and collect_meta.get("order_verified") is not False
-                    ),
-                )
-            attachments = await _save_attachments(
-                state_dir, chat_id, final_title, turns, sess, live is not None, port, chat_url, deadline, needs,
-            )
-            await _sync_post_attachment_states(state_dir, chat_id, turns, attachments, has_more_map, needs, job_rids)
+        out = await _run_in_host_chat_tab(
+            port, chat_url, _run_in_tab, cfg=cfg, timeout_s=min(10.0, effective_timeout),
+        )
     except Exception as exc:
         err_msg = str(exc) if isinstance(exc, TimeoutError) and str(exc) in _WAIT_ERR_CODES else type(exc).__name__
         return {"ok": False, "reason": err_msg, "chat_id": chat_id}
 
-    per_rid_errors = dict(collect_meta.get("per_rid_errors") or {})
-    if stats["inserted_ids"]:
-        _trigger_chat_summary_async(state_dir, stats["inserted_ids"])
-    return {
-        "ok": True,
-        "chat_id": chat_id,
-        "chat_title": final_title,
-        "task_group_id": effective_group_id,
-        "attachments": attachments,
-        "has_more_history": has_more_map,
-        "per_rid_errors": per_rid_errors,
-        "order_verified": collect_meta.get("order_verified") is not False,
-        **stats,
-    }
+    if out.get("ok") and out.get("inserted_ids"):
+        _trigger_chat_summary_async(state_dir, out["inserted_ids"])
+        try:
+            from .multi_engine.pilot_policy import trigger_host_quota_refresh_async
+
+            trigger_host_quota_refresh_async(state_dir, trigger="chat_sync", chat_id=chat_id)
+        except Exception:
+            pass
+    return out
 
 
 async def sync_host_chat_once(

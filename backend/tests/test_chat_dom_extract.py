@@ -106,17 +106,15 @@ class TargetedSyncTests(unittest.TestCase):
             for i, prompt in enumerate("ABCD", 1):
                 turn_binding.register_card_seq(conn, chat_id=CID, rid=RIDS[prompt], seq=i)
             conn.commit()
-        self.live = AsyncMock()
-        self.background = AsyncMock()
+        self.sess = AsyncMock()
         self.enterContext(patch.object(scheduler, "_wake"))
         self.enterContext(patch.object(scheduler.gemini_client_state, "get_chat_snapshot", return_value=None))
-        self.enterContext(patch.object(sync, "_find_live_chat_ws", return_value="live"))
         self.enterContext(patch.object(sync, "_trigger_chat_summary_async"))
-        self.enterContext(patch.object(sync, "CdpSession", side_effect={"live": self.live, "temp": self.background}.__getitem__))
-        self.create = self.enterContext(patch.object(sync, "create_tab", return_value={
-            "id": "isolated", "webSocketDebuggerUrl": "temp",
-        }))
-        self.close = self.enterContext(patch.object(sync, "close_tab", new_callable=AsyncMock))
+
+        async def _fake_run_in_tab(_port, _url, fn, **_kwargs):
+            return await fn(self.sess)
+
+        self.run_tab = self.enterContext(patch.object(sync, "_run_in_host_chat_tab", side_effect=_fake_run_in_tab))
 
     def collect(self, manual=False):
         scheduler.enqueue_card_sync(self.base, chat_id=CID, card_id="ops_2", manual=manual)
@@ -134,24 +132,25 @@ class TargetedSyncTests(unittest.TestCase):
         anchors = transcripts.recent_turn_hashes(self.base, CID)
         anchor_rids = transcripts.recent_turn_rids(self.base, CID)
         self.assertEqual(sync._slice_new_turns(self.base, turns, anchors, anchor_rids=anchor_rids), ([], True))
-        self.live.eval.return_value = snapshot(*turns)
+        self.sess.eval.return_value = snapshot(*turns)
         self.assertEqual(self.collect()["status"], "done")
         self.assertEqual([t["assistant_text"] for t in self.recorded()], ["answer B"])
         self.assertFalse(transcripts.list_turns_for_group(self.base, "ops_1"))
-        self.create.assert_not_awaited()
 
     def test_single_unrelated_turn_is_never_assigned_to_requested_card(self):
-        self.live.eval.return_value = self.background.eval.return_value = snapshot(reply("unrelated"))
+        self.sess.eval.return_value = snapshot(reply("unrelated"))
         with patch.object(sync, "wait_for_turns", return_value=([reply("unrelated")], "")):
             self.assertEqual(self.collect(manual=True)["status"], "retrying")
         self.assertEqual(self.recorded(), [])
 
-    def test_canvas_failure_preserves_body_and_manual_retry_uses_only_isolated_tab(self):
-        self.live.eval.return_value = snapshot(reply("B", 4, has_canvas=True))
-        rendered = snapshot(reply("B", 1, has_canvas=True))
+    def test_canvas_failure_preserves_body_and_manual_retry_exports_in_place(self):
+        turn_b = snapshot(reply("B", 1, has_canvas=True))
         data = base64.b64encode(b"<html>test</html>").decode()
-        self.background.eval.side_effect = [rendered, TimeoutError(), rendered,
-                                            [{"index": 0, "name": "page.html", "data": data}]]
+        self.sess.eval.side_effect = [
+            turn_b, TimeoutError(),
+            turn_b, [{"index": 0, "name": "page.html", "data": data}],
+            turn_b,
+        ]
         state = self.collect()
         self.assertEqual(state["status"], "partial")
         self.assertEqual(self.recorded()[0]["assistant_text"], "answer B")
@@ -164,27 +163,21 @@ class TargetedSyncTests(unittest.TestCase):
         self.assertEqual(self.collect(manual=True)["status"], "done")
         turn, = self.recorded()
         self.assertEqual(turn["media"][0]["kind"], "file")
-        self.assertEqual(self.create.await_count, 2)
-        self.assertTrue(all(c.kwargs["background"] for c in self.create.await_args_list))
-        self.assertEqual([c.args[0] for c in self.close.await_args_list], ["isolated", "isolated"])
-        self.assertEqual(self.background.close.await_count, 2)
-        self.assertIn(")([1],", self.background.eval.await_args.args[0])
-        self.assertTrue(all(c.args[0] == dom._EXTRACT_TURNS_JS for c in self.live.eval.await_args_list))
+        self.assertEqual(self.run_tab.await_count, 2)
         self.collect(manual=True)
-        self.assertEqual(self.create.await_count, 2)
+        self.assertEqual(self.run_tab.await_count, 3)
 
     def test_image_failure_and_exhausted_budget_are_partial(self):
-        self.live.eval.return_value = snapshot(reply("B", raw_media=[{"src": "blob:missing", "role": "assistant"}]))
+        self.sess.eval.return_value = snapshot(reply("B", raw_media=[{"src": "blob:missing", "role": "assistant"}]))
         with patch.object(sync, "materialize_turn_media", side_effect=TimeoutError):
             self.assertEqual(self.collect()["status"], "partial")
         self.assertEqual(self.recorded()[0]["assistant_text"], "answer B")
         store.queue_card(self.base, CID, "ops_1", RIDS["A"])
-        with patch.object(sync, "_try_collect_live_tab", return_value=(
-            self.live, [dict(reply("A", has_canvas=True), task_group_id="ops_1")], "",
-        )):
+        with patch.object(sync, "_collect_turns_from_tab", AsyncMock(return_value=(
+            [dict(reply("A", has_canvas=True), task_group_id="ops_1")], "", False,
+        ))):
             result = asyncio.run(sync._sync_host_chat_impl(
                 self.base, port=9223, task_group_id="", chat_id=CID, timeout_s=0.5,
             ))
         self.assertTrue(result["ok"])
         self.assertEqual(store.get_card_sync_state(self.base, CID, "ops_1")["status"], "partial")
-        self.create.assert_not_awaited()

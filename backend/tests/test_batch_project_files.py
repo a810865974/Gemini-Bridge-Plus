@@ -284,7 +284,7 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
                 expected_sha256=sha("stale"),
                 edits=[{"old_text": "line1 = 1", "new_text": "line1 = 2"}],
             )
-        with self.assertRaisesRegex(ValueError, r"Closest lines \(L2-L3\):"):
+        with self.assertRaisesRegex(ValueError, r"Closest lines \(L1-L4\):"):
             await self.call(
                 "apply_patch",
                 path="code.py",

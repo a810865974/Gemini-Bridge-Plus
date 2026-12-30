@@ -22,6 +22,10 @@
       "hud.refreshAllTitle": "刷新执行动态与额度状态",
       "hud.filterAll": "全部",
       "hud.filterChanges": "只看改动",
+      "hud.filterOps": "执行动态",
+      "hud.filterFileChanges": "文件改动",
+      "hud.tabOps": "执行动态",
+      "hud.tabPlans": "规划",
       "hud.noOps": "暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。",
       "hud.noOpsChanges": "暂无包含文件改动的记录。",
       "hud.opsRefreshed": "执行动态已刷新（共 {count} 条）",
@@ -117,6 +121,10 @@
       "hud.refreshAllTitle": "Refresh activity and quota",
       "hud.filterAll": "All",
       "hud.filterChanges": "Changes",
+      "hud.filterOps": "Activity",
+      "hud.filterFileChanges": "File Changes",
+      "hud.tabOps": "Activity",
+      "hud.tabPlans": "Plans",
       "hud.noOps": "No local tool operations yet. Calls are grouped by task automatically.",
       "hud.noOpsChanges": "No operations with file changes yet.",
       "hud.opsRefreshed": "Activity refreshed ({count} items)",
@@ -246,6 +254,14 @@
       bumpEpoch: () => { _hudStateEpoch += 1; },
     })
     : null;
+  const planCtrl = window.createHudPlanController
+    ? window.createHudPlanController({
+      state, t, esc, api, dispatch, toast, renderOpsGroups,
+      bumpEpoch: () => { _hudStateEpoch += 1; },
+      pollLoop,
+    })
+    : null;
+  if (planCtrl) window.__gbPlanCtrl = planCtrl;
 
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
@@ -269,6 +285,7 @@
       const k = el.getAttribute("data-i18n-title");
       if (k) el.setAttribute("title", t(k));
     });
+    planCtrl?.syncOpsFilterUi?.();
     renderApprovals(state.lastApprovals);
     renderOpsGroups();
     syncDockStatus();
@@ -475,19 +492,11 @@
         toast(String(err), true);
       }
     });
-    document.querySelectorAll("[data-ops-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const next = btn.dataset.opsFilter === "changes" ? "changes" : "all";
-        if (state.opsFilter === next) return;
-        state.opsFilter = next;
-        renderOpsGroups();
-      });
-    });
-
     document.getElementById("hud-proj").addEventListener("change", (e) => {
       state.selectedProjectId = e.target.value;
       state.manualProjectId = e.target.value;
       renderOpsGroups();
+      planCtrl?.onProjectChanged();
     });
 
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
@@ -917,6 +926,7 @@
   }
 
   function maybeAutoSwitchProject(activeCalls, opsGroups) {
+    if (typeof window !== "undefined" && window.__gbPlanCtrl?.isPlanEditingOrActive?.()) return false;
     let targetProj = "";
     let key = "";
     const live = (activeCalls || []).find((c) => c && c.projectId && c.action !== "agent_job_status");
@@ -944,6 +954,7 @@
   let _pollInFlight = null;
   let _pollPending = false;
   let _hudStateEpoch = 0;
+  let _pollGen = 0;
 
   function pollLoop() {
     _pollPending = true;
@@ -970,7 +981,8 @@
 
   async function refreshSections() {
       const reqEpoch = _hudStateEpoch;
-      const baseOptions = { lang: state.lang, perChat: true };
+      const reqGen = typeof _pollGen === "number" ? _pollGen : 0;
+      const baseOptions = { lang: state.lang, perChat: true, projectId: state.selectedProjectId || "" };
       if (state.opsChatLimits && state.opsChatLimits.size > 0) {
         baseOptions.chatLimits = Object.fromEntries(state.opsChatLimits);
       }
@@ -980,8 +992,32 @@
       const batchOptions = state.lastHudBatchVersion
         ? { ...baseOptions, ifNoneMatch: state.lastHudBatchVersion }
         : baseOptions;
-      const batch = await dispatch("hud.batch", batchOptions);
-      if (reqEpoch !== _hudStateEpoch) return;
+      let timedOut = false;
+      let batch;
+      if (typeof setTimeout === "function") {
+        let timerId = null;
+        try {
+          batch = await Promise.race([
+            dispatch("hud.batch", batchOptions),
+            new Promise((resolve) => {
+              timerId = setTimeout(() => {
+                timedOut = true;
+                resolve(null);
+              }, 12000);
+            }),
+          ]);
+        } finally {
+          if (timerId !== null && typeof clearTimeout === "function") clearTimeout(timerId);
+        }
+      } else {
+        batch = await dispatch("hud.batch", batchOptions);
+      }
+      if (timedOut) {
+        state.lastHudBatchVersion = "";
+        if (typeof _pollGen === "number") _pollGen += 1;
+        return;
+      }
+      if (reqEpoch !== _hudStateEpoch || (typeof _pollGen === "number" && reqGen !== _pollGen)) return;
       let sections = batch?.ok ? batch.data : null;
       if (sections && sections.unchanged === true) {
         if (typeof sections.stateVersion === "string" && sections.stateVersion) {
@@ -1002,7 +1038,7 @@
           dispatch("approvals.list"),
           dispatch("ops.groups", baseOptions),
         ]);
-        if (reqEpoch !== _hudStateEpoch) return;
+        if (reqEpoch !== _hudStateEpoch || (typeof _pollGen === "number" && reqGen !== _pollGen)) return;
         const [dashboard, approvals, ops] = replies.map((res) => res?.ok ? res.data : null);
         sections = { dashboard, approvals, ops };
       } else if (typeof sections.stateVersion === "string") {
@@ -1042,6 +1078,12 @@
       state.opsChatLoadingMore?.clear();
 
       maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
+      if (sections.planSummary !== undefined) {
+        state.planSummary = sections.planSummary;
+        if (typeof window !== "undefined" && window.__gbPlanCtrl?.onPlanSummary) {
+          window.__gbPlanCtrl.onPlanSummary(sections.planSummary);
+        }
+      }
       renderOpsGroups();
       syncActivePollTimer();
       if (approvals) renderApprovals(approvals.items || []);
@@ -1070,6 +1112,7 @@
   }
 
   let _pushTimer = null;
+  let _pushNeedState = false;
   let _pushNeedQuota = false;
   let _pushQuotaAll = false;
   const _pushQuotaEngines = new Set();
@@ -1090,6 +1133,7 @@
     }
   }
   window.__gbOnStateChanged = (payload) => {
+    _pushNeedState = true;
     if (payload && payload.reason === "quota") {
       _pushNeedQuota = true;
       const eng = String(payload.engine || "").trim().toLowerCase();
@@ -1100,6 +1144,7 @@
     _pushTimer = setTimeout(() => {
       _pushTimer = null;
       if (!document.hidden) {
+        _pushNeedState = false;
         pollLoop();
         flushPendingQuotaRefresh();
       }
@@ -1112,6 +1157,7 @@
     bindEvents();
     bindQuotaEvents();
     cardMarks?.bindEvents();
+    planCtrl?.bindEvents();
     applyHudLanguage(state.lang);
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_lang") applyHudLanguage(e.newValue || "zh-CN");
@@ -1130,19 +1176,32 @@
         return refreshQuotaIfStale(QUOTA_AUTO_REFRESH_MS);
       }).catch(() => {});
     };
+    const flushDirtyOnReveal = () => {
+      if (document.hidden) return;
+      syncActivePollTimer();
+      if (_pushNeedState) {
+        _pushNeedState = false;
+        state.lastHudBatchVersion = "";
+      }
+      refreshVisible();
+      flushPendingQuotaRefresh();
+    };
     requestAnimationFrame(() => setTimeout(refreshVisible, 750));
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
-        syncActivePollTimer();
-        refreshVisible();
-        flushPendingQuotaRefresh();
+        flushDirtyOnReveal();
       } else {
         syncActivePollTimer();
       }
     });
+    window.addEventListener("focus", () => {
+      if (!document.hidden && (_pushNeedState || _pushNeedQuota)) {
+        flushDirtyOnReveal();
+      }
+    });
     setInterval(() => {
       refreshVisible();
-    }, 60000);
+    }, 30000);
   }
 
   if (api()) {

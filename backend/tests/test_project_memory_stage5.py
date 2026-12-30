@@ -423,6 +423,28 @@ class Stage5Tests(unittest.TestCase):
         self.assertEqual(notify.call_count, 2)
         self.assertEqual(self.model.call_count, 2)
 
+    def test_rows_matches_unscoped_job_card_when_chat_id_passed(self):
+        self.turn("work", 0, "one.py", chat="chat")
+        self.native("sync")
+        store = memory.ProjectMemoryStore(self.state, "A")
+        with store.connection(write=True) as db:
+            db.execute(
+                "INSERT INTO memory_cycles (cycle_id, card_key, chat_id, started_at, occurred_at, time_source, "
+                "kind_flags, excerpt, source_hash, boundary, visible, shared) "
+                "VALUES ('cyc-job-1', 'job:me_test_1', '', 1, 1, 'finished_ts', '[\"change\"]', 'job done', 'h1', 'work', 1, 0)"
+            )
+            db.execute(
+                "INSERT INTO memory_cycles (cycle_id, card_key, chat_id, started_at, occurred_at, time_source, "
+                "kind_flags, excerpt, source_hash, boundary, visible, shared) "
+                "VALUES ('cyc-ops-1', 'ops_empty_chat', '', 1, 1, 'finished_ts', '[\"change\"]', 'ops done', 'h2', 'work', 1, 0)"
+            )
+            db.commit()
+        with store.connection() as db:
+            matched = memory._rows(db, ["job:me_test_1"], "some-chat")
+            self.assertEqual([r["cycle_id"] for r in matched], ["cyc-job-1"])
+            # Non-job cards must stay strictly isolated by chat_id.
+            self.assertEqual(memory._rows(db, ["ops_empty_chat"], "some-chat"), [])
+
     def test_auto_queue(self):
         old = self.turn("old", -7200, "old.py", key="old")
         new = self.turn("implement", 0, "one.py")

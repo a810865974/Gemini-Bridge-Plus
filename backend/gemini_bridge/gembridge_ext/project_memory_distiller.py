@@ -230,6 +230,17 @@ def _rows(db, keys, chat):
                           (key, chat or "", chat or "", SCHEMA_VERSION)).fetchall()
         if rows:
             return rows if len({r["chat_id"] for r in rows}) == 1 else []
+        if chat and str(key).startswith("job:"):
+            # Standalone background job cycles persist chat_id='' while HUD may pass the active chatId.
+            unscoped = db.execute(f"""SELECT c.cycle_id,c.card_key,c.chat_id,c.source_hash,c.boundary,c.shared,c.kind_flags,d.status,d.digest_json,
+                {"d.total_tokens" if has_tokens else "0"} AS total_tokens,
+                d.input_mode,d.model,d.source_turn_count,d.used_turn_count,d.generated_at,d.schema_version,
+                d.source_hash AS digest_hash FROM memory_cycles c LEFT JOIN cycle_digests d USING(cycle_id)
+                WHERE c.visible AND c.card_key=? AND c.chat_id=''
+                ORDER BY (d.status='ready' AND d.schema_version=?) DESC,d.generated_at DESC,c.cycle_id""",
+                                  (key, SCHEMA_VERSION)).fetchall()
+            if unscoped:
+                return unscoped
     return []
 
 

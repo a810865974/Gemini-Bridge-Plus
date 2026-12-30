@@ -124,12 +124,12 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
             with patch.object(chat_sync_scheduler, "_wake"):
                 chat_sync_scheduler.enqueue_card_sync(base, chat_id="chat123", card_id="ops_3")
+            async def _run_tab(_port, _url, fn, **_kw):
+                return await fn(sess)
+
             with (
                 patch.object(host_chat_sync, "_resolve_target_chat", AsyncMock(return_value=target)),
-                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "1", "webSocketDebuggerUrl": "ws"})) as create,
-                patch.object(host_chat_sync, "CdpSession", return_value=sess),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()) as close,
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_tab) as run_tab,
                 patch.object(host_chat_sync, "_collect_turns_from_tab", AsyncMock(return_value=(
                     [{"user_text": "q", "assistant_text": "a", "task_group_id": "ops_3"}], "title", False))),
                 patch.object(host_chat_sync, "_summarize_inserted_turns", AsyncMock(side_effect=TimeoutError)),
@@ -137,9 +137,7 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
                 self.assertEqual(chat_sync_scheduler.run_due_once(base), 1)
             self.assertEqual(get_card_sync_state(base, "chat123", "ops_3")["status"], "done")
             self.assertEqual(list_turns_for_group(base, "ops_3")[0]["assistant_text"], "a")
-            sess.close.assert_awaited_once()
-            self.assertTrue(create.await_args.kwargs["background"])
-            close.assert_awaited_once()
+            run_tab.assert_awaited_once()
 
     def test_search_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -880,20 +878,20 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                 + [{"rid": t2, "user_text": "tool_2", "assistant_text": "ans_t2", "turn_status": "settled", "responseIndex": 10}]
             )
 
-            # 1. Auto sync: background=True, zero scroll, no anchor hit & at_top=False -> has_more_history=True.
+            # 1. Auto sync: single tab, zero scroll, no anchor hit & at_top=False -> has_more_history=True.
             auto_sess = AsyncMock()
             auto_sess.eval.return_value = {"url": url, "title": "Long Chat", "turns": first_screen, "at_top": False, "hydrated": True}
+
+            async def _run_auto(_port, _url, fn, **_kw):
+                return await fn(auto_sess)
+
             with (
                 patch.object(chat_sync_scheduler, "_wake"),
-                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t1", "webSocketDebuggerUrl": "ws1"})) as create_auto,
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=auto_sess),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_auto),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 chat_sync_scheduler.enqueue_card_sync(state_dir, chat_id=cid, card_id="ops_20")
                 self.assertEqual(chat_sync_scheduler.run_due_once(state_dir), 1)
-            self.assertTrue(create_auto.await_args.kwargs["background"])
             st = get_card_sync_state(state_dir, cid, "ops_20")
             self.assertEqual((st["status"], st["has_more_history"]), ("done", 1))
             self.assertEqual(
@@ -901,18 +899,20 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                 [f"mid_{i}" for i in range(4, 10)] + ["tool_2"],
             )
 
-            # 2. Manual loadOlder: visible tab (background=False), scrolls up, merges earlier turns in forward order & clears flag.
+            # 2. Manual loadOlder: in-place scroll on sole tab, merges earlier turns in forward order & clears flag.
             older_sess = AsyncMock()
             older_sess.eval.side_effect = [
                 {"url": url, "title": "Long Chat", "turns": first_screen, "at_top": False, "hydrated": True},
                 {"scrolled": True, "atTop": False, "beforeTop": 800, "scrollTop": 0, "scrollHeight": 2400},
                 {"url": url, "title": "Long Chat", "turns": older_loaded, "at_top": False, "hydrated": True},
             ]
+
+            async def _run_older(_port, _url, fn, **_kw):
+                return await fn(older_sess)
+
             with (
                 patch.object(chat_sync_scheduler, "_wake"),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t2", "webSocketDebuggerUrl": "ws2"})) as create_older,
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=older_sess),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_run_older),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             ):
                 res = hub_hud_ops.read_ops(
@@ -923,7 +923,6 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                 self.assertEqual(res["chatSyncState"]["status"], "queued")
                 self.assertTrue(res["chatSyncState"]["hasMoreHistory"])
                 self.assertEqual(chat_sync_scheduler.run_due_once(state_dir), 1)
-            self.assertFalse(create_older.await_args.kwargs["background"])
             st_after = get_card_sync_state(state_dir, cid, "ops_20")
             self.assertEqual((st_after["status"], st_after["has_more_history"], st_after["load_older"]), ("done", 0, 0))
             self.assertEqual(

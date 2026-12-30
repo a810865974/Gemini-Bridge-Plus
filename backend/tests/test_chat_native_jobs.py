@@ -94,12 +94,12 @@ class ChatNativeJobsTests(unittest.TestCase):
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
             sess = AsyncMock()
             sess.eval.return_value = {"url": f"https://gemini.google.com/u/0/app/{cid}", "turns": [], "hydrated": False}
+            async def _fake_tab(_port, _url, fn, **_kw):
+                return await fn(sess)
+
             with (
                 patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t", "webSocketDebuggerUrl": "ws"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_fake_tab),
             ):
                 res = asyncio.run(host_chat_sync.sync_host_chat_once(
                     base, chat_id=cid, targeted=True, timeout_s=1.0,
@@ -227,7 +227,7 @@ class ChatNativeJobsTests(unittest.TestCase):
             async def _run_save():
                 deadline = asyncio.get_running_loop().time() + 10.0
                 return await host_chat_sync._save_attachments(
-                    base, cid, "Title", [turn], AsyncMock(), False, 9223, f"https://gemini.google.com/app/{cid}",
+                    base, cid, "Title", [turn], AsyncMock(),
                     deadline, {f"turn:{rid}": ""},
                 )
             with patch.object(host_chat_sync, "materialize_turn_media", AsyncMock()):
@@ -440,12 +440,12 @@ class ChatNativeJobsTests(unittest.TestCase):
                     {"rid": rid_ok, "user_text": "qok", "assistant_text": "done reply", "turn_status": "settled", "responseIndex": 1},
                 ],
             }
+            async def _fake_tab(_port, _url, fn, **_kw):
+                return await fn(sess)
+
             with (
                 patch.object(chat_dom_extract.asyncio, "sleep", AsyncMock()),
-                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t", "webSocketDebuggerUrl": "ws"})),
-                patch.object(host_chat_sync, "close_tab", AsyncMock()),
-                patch.object(host_chat_sync, "CdpSession", return_value=sess),
+                patch.object(host_chat_sync, "_run_in_host_chat_tab", side_effect=_fake_tab),
                 patch.object(host_chat_sync, "_trigger_chat_summary_async"),
                 patch.object(host_chat_sync.collect, "_FIRST_RENDER_TIMEOUT_SEC", 0.05),
             ):

@@ -21,7 +21,7 @@ from .command_policy import command_allow_options, command_prefix, valid_prefixe
 from .control_store_usage import (
     compact_sub_steps_json, fetch_rows_by_job_ids, is_stale_gemini_web_row, usage_row_to_dict,
 )
-from .gembridge_ext import turn_binding
+from .gembridge_ext import plan_store, turn_binding
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 from .settings import read_json
@@ -150,7 +150,136 @@ _HUD_REV_TRIGGER_TABLES = (
     "policies",
     "owner_notes",
     "last_tool_calls",
+    "turn_cards",
+    "pending_tool_bindings",
+    "plans",
 )
+
+_SCHEMA_BASE_DDL = """
+    BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS state_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0);
+    INSERT OR IGNORE INTO state_meta(k, v) VALUES ('hud_rev', 0);
+    CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,label TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS catalogs(instance TEXT PRIMARY KEY,data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid));
+    CREATE TABLE IF NOT EXISTS chat_sessions(
+        cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+        mode TEXT NOT NULL DEFAULT 'inherit', project TEXT, revision INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(cid,chat_path));
+    CREATE TABLE IF NOT EXISTS policies(cid TEXT,project TEXT,revision INTEGER,data TEXT,
+        PRIMARY KEY(cid,project));
+    CREATE TABLE IF NOT EXISTS approvals(
+        id TEXT PRIMARY KEY, instance TEXT, cid TEXT, project TEXT, action TEXT,
+        targets TEXT, impact TEXT, diff TEXT, args TEXT, snapshot TEXT, revision INTEGER,
+        created REAL, expires REAL, status TEXT, result TEXT, session_token TEXT,
+        compact_result INTEGER NOT NULL DEFAULT 0, omit_diff INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS approvals_state ON approvals(instance,status);
+    CREATE INDEX IF NOT EXISTS idx_approvals_status_expires ON approvals(status, expires);
+    CREATE INDEX IF NOT EXISTS idx_approvals_created ON approvals(created DESC);
+    CREATE TABLE IF NOT EXISTS owner_notes(
+        id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
+        status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
+        sender TEXT NOT NULL DEFAULT 'owner', instance TEXT NOT NULL DEFAULT '',
+        session_token TEXT, scope TEXT NOT NULL DEFAULT 'unassigned');
+    CREATE INDEX IF NOT EXISTS owner_notes_queue ON owner_notes(status,created_at);
+    CREATE INDEX IF NOT EXISTS owner_note_route ON owner_notes(instance,scope,created_at);
+    CREATE TABLE IF NOT EXISTS note_deliveries(
+        note_id TEXT NOT NULL, cid TEXT NOT NULL, recipient TEXT NOT NULL,
+        PRIMARY KEY(note_id,cid,recipient));
+    CREATE TABLE IF NOT EXISTS reply_bindings(
+        reply_id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL,
+        session_token TEXT NOT NULL, agent_from TEXT NOT NULL, expires REAL NOT NULL,
+        note_id TEXT);
+    CREATE INDEX IF NOT EXISTS reply_expiry ON reply_bindings(expires);
+    CREATE TABLE IF NOT EXISTS activity(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
+        action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
+        job_id TEXT, chat_id TEXT, chat_title TEXT, turn_id TEXT,
+        turn_prompt TEXT, call_id TEXT, started REAL);
+    CREATE INDEX IF NOT EXISTS idx_activity_chat_seq ON activity(chat_id, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_turn_id ON activity(turn_id);
+    CREATE INDEX IF NOT EXISTS idx_activity_aid ON activity(aid) WHERE aid IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_activity_call_id ON activity(call_id) WHERE call_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS active_tool_calls(
+        instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
+        action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
+        connection_id TEXT, job_id TEXT, observed_chat_id TEXT,
+        chat_title TEXT, turn_id TEXT, turn_prompt TEXT,
+        PRIMARY KEY(instance,id));
+    CREATE TABLE IF NOT EXISTS local_job_controls(
+        instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
+        finished REAL, outcome TEXT, PRIMARY KEY(instance,id));
+    CREATE TABLE IF NOT EXISTS last_tool_calls(
+        instance TEXT PRIMARY KEY, id TEXT NOT NULL, project TEXT NOT NULL,
+        action TEXT NOT NULL, status TEXT NOT NULL, finished REAL NOT NULL, summary TEXT, chat_path TEXT);
+    CREATE TABLE IF NOT EXISTS handles(
+        id TEXT, kind TEXT, cid TEXT, project TEXT, permission TEXT, target TEXT,
+        session_token TEXT, PRIMARY KEY(id,kind));
+    CREATE TABLE IF NOT EXISTS window_captures(
+        path TEXT PRIMARY KEY, cid TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS engine_usage_records(
+        job_id TEXT PRIMARY KEY,
+        started_ts REAL NOT NULL,
+        finished_ts REAL NOT NULL,
+        project_id TEXT,
+        engine TEXT NOT NULL,
+        model TEXT,
+        effort TEXT,
+        readonly INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_hit_pct REAL,
+        quota_after_json TEXT,
+        thread_id TEXT,
+        summary_preview TEXT,
+        prompt_preview TEXT,
+        full_log_path TEXT,
+        ui_summary TEXT DEFAULT '',
+        ui_summary_model TEXT DEFAULT '',
+        ui_summary_status TEXT DEFAULT '',
+        ui_review_json TEXT NOT NULL DEFAULT '',
+        prompt_ui_summary TEXT DEFAULT '',
+        prompt_ui_summary_model TEXT DEFAULT '',
+        prompt_ui_summary_status TEXT DEFAULT '',
+        take_ui_summary TEXT NOT NULL DEFAULT '',
+        take_ui_summary_model TEXT NOT NULL DEFAULT '',
+        take_ui_summary_status TEXT NOT NULL DEFAULT '',
+        ui_title TEXT DEFAULT '',
+        ui_title_model TEXT DEFAULT '',
+        ui_title_status TEXT DEFAULT '',
+        assistant_preview TEXT DEFAULT '',
+        changed_files_json TEXT DEFAULT '',
+        sub_steps_json TEXT DEFAULT '',
+        is_review INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts ON engine_usage_records(project_id, finished_ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_engine_usage_started_ts ON engine_usage_records(started_ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_engine_usage_running ON engine_usage_records(finished_ts) WHERE status='running';
+    CREATE TABLE IF NOT EXISTS engine_live_prompts(
+        job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
+    );
+    DROP INDEX IF EXISTS idx_activity_chat_id;
+    COMMIT;
+"""
+
+
+def _hud_rev_trigger_ddl() -> str:
+    nl = chr(10)
+    stmts = nl.join(
+        f"CREATE TRIGGER IF NOT EXISTS trg_hud_rev_{tbl}_{ev} "
+        f"AFTER {ev.upper()} ON {tbl} BEGIN "
+        "INSERT INTO state_meta(k, v) VALUES ('hud_rev', 1) "
+        "ON CONFLICT(k) DO UPDATE SET v = v + 1; END;"
+        for tbl in _HUD_REV_TRIGGER_TABLES
+        for ev in ("insert", "update", "delete")
+    )
+    return f"BEGIN IMMEDIATE;{nl}{stmts}{nl}PRAGMA user_version = 4;{nl}COMMIT;"
 
 
 class Store(NoteRouting):
@@ -302,135 +431,16 @@ class Store(NoteRouting):
                     db.execute("PRAGMA journal_mode=WAL")
                 db.execute("PRAGMA journal_size_limit=67108864")
                 cur_user_ver = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
-                hud_rev_triggers = "\n".join(
-                    f"CREATE TRIGGER IF NOT EXISTS trg_hud_rev_{tbl}_{ev} "
-                    f"AFTER {ev.upper()} ON {tbl} BEGIN "
-                    "INSERT INTO state_meta(k, v) VALUES ('hud_rev', 1) "
-                    "ON CONFLICT(k) DO UPDATE SET v = v + 1; END;"
-                    for tbl in _HUD_REV_TRIGGER_TABLES
-                    for ev in ("insert", "update", "delete")
-                )
-                db.executescript(f"""
-                    BEGIN IMMEDIATE;
-                    CREATE TABLE IF NOT EXISTS state_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0);
-                    INSERT OR IGNORE INTO state_meta(k, v) VALUES ('hud_rev', 0);
-                    CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,label TEXT NOT NULL);
-                    CREATE TABLE IF NOT EXISTS catalogs(instance TEXT PRIMARY KEY,data TEXT NOT NULL);
-                    CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid));
-                    CREATE TABLE IF NOT EXISTS chat_sessions(
-                        cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
-                        mode TEXT NOT NULL DEFAULT 'inherit', project TEXT, revision INTEGER NOT NULL DEFAULT 1,
-                        PRIMARY KEY(cid,chat_path));
-                    CREATE TABLE IF NOT EXISTS policies(cid TEXT,project TEXT,revision INTEGER,data TEXT,
-                        PRIMARY KEY(cid,project));
-                    CREATE TABLE IF NOT EXISTS approvals(
-                        id TEXT PRIMARY KEY, instance TEXT, cid TEXT, project TEXT, action TEXT,
-                        targets TEXT, impact TEXT, diff TEXT, args TEXT, snapshot TEXT, revision INTEGER,
-                        created REAL, expires REAL, status TEXT, result TEXT, session_token TEXT,
-                        compact_result INTEGER NOT NULL DEFAULT 0, omit_diff INTEGER NOT NULL DEFAULT 0);
-                    CREATE INDEX IF NOT EXISTS approvals_state ON approvals(instance,status);
-                    CREATE INDEX IF NOT EXISTS idx_approvals_status_expires ON approvals(status, expires);
-                    CREATE INDEX IF NOT EXISTS idx_approvals_created ON approvals(created DESC);
-                    CREATE TABLE IF NOT EXISTS owner_notes(
-                        id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
-                        status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
-                        sender TEXT NOT NULL DEFAULT 'owner', instance TEXT NOT NULL DEFAULT '',
-                        session_token TEXT, scope TEXT NOT NULL DEFAULT 'unassigned');
-                    CREATE INDEX IF NOT EXISTS owner_notes_queue ON owner_notes(status,created_at);
-                    CREATE INDEX IF NOT EXISTS owner_note_route ON owner_notes(instance,scope,created_at);
-                    CREATE TABLE IF NOT EXISTS note_deliveries(
-                        note_id TEXT NOT NULL, cid TEXT NOT NULL, recipient TEXT NOT NULL,
-                        PRIMARY KEY(note_id,cid,recipient));
-                    CREATE TABLE IF NOT EXISTS reply_bindings(
-                        reply_id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL,
-                        session_token TEXT NOT NULL, agent_from TEXT NOT NULL, expires REAL NOT NULL,
-                        note_id TEXT);
-                    CREATE INDEX IF NOT EXISTS reply_expiry ON reply_bindings(expires);
-                    CREATE TABLE IF NOT EXISTS activity(
-                        seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
-                        action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
-                        job_id TEXT, chat_id TEXT, chat_title TEXT, turn_id TEXT,
-                        turn_prompt TEXT, call_id TEXT, started REAL);
-                    CREATE INDEX IF NOT EXISTS idx_activity_chat_seq ON activity(chat_id, seq DESC);
-                    CREATE INDEX IF NOT EXISTS idx_activity_turn_id ON activity(turn_id);
-                    CREATE INDEX IF NOT EXISTS idx_activity_aid ON activity(aid) WHERE aid IS NOT NULL;
-                    CREATE INDEX IF NOT EXISTS idx_activity_call_id ON activity(call_id) WHERE call_id IS NOT NULL;
-                    CREATE TABLE IF NOT EXISTS active_tool_calls(
-                        instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
-                        action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
-                        connection_id TEXT, job_id TEXT, observed_chat_id TEXT,
-                        chat_title TEXT, turn_id TEXT, turn_prompt TEXT,
-                        PRIMARY KEY(instance,id));
-                    CREATE TABLE IF NOT EXISTS local_job_controls(
-                        instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
-                        finished REAL, outcome TEXT, PRIMARY KEY(instance,id));
-                    CREATE TABLE IF NOT EXISTS last_tool_calls(
-                        instance TEXT PRIMARY KEY, id TEXT NOT NULL, project TEXT NOT NULL,
-                        action TEXT NOT NULL, status TEXT NOT NULL, finished REAL NOT NULL, summary TEXT, chat_path TEXT);
-                    CREATE TABLE IF NOT EXISTS handles(
-                        id TEXT, kind TEXT, cid TEXT, project TEXT, permission TEXT, target TEXT,
-                        session_token TEXT, PRIMARY KEY(id,kind));
-                    CREATE TABLE IF NOT EXISTS window_captures(
-                        path TEXT PRIMARY KEY, cid TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL);
-                    CREATE TABLE IF NOT EXISTS engine_usage_records(
-                        job_id TEXT PRIMARY KEY,
-                        started_ts REAL NOT NULL,
-                        finished_ts REAL NOT NULL,
-                        project_id TEXT,
-                        engine TEXT NOT NULL,
-                        model TEXT,
-                        effort TEXT,
-                        readonly INTEGER NOT NULL DEFAULT 1,
-                        status TEXT NOT NULL,
-                        duration_ms INTEGER NOT NULL DEFAULT 0,
-                        input_tokens INTEGER NOT NULL DEFAULT 0,
-                        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-                        output_tokens INTEGER NOT NULL DEFAULT 0,
-                        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-                        total_tokens INTEGER NOT NULL DEFAULT 0,
-                        cache_hit_pct REAL,
-                        quota_after_json TEXT,
-                        thread_id TEXT,
-                        summary_preview TEXT,
-                        prompt_preview TEXT,
-                        full_log_path TEXT,
-                        ui_summary TEXT DEFAULT '',
-                        ui_summary_model TEXT DEFAULT '',
-                        ui_summary_status TEXT DEFAULT '',
-                        ui_review_json TEXT NOT NULL DEFAULT '',
-                        prompt_ui_summary TEXT DEFAULT '',
-                        prompt_ui_summary_model TEXT DEFAULT '',
-                        prompt_ui_summary_status TEXT DEFAULT '',
-                        take_ui_summary TEXT NOT NULL DEFAULT '',
-                        take_ui_summary_model TEXT NOT NULL DEFAULT '',
-                        take_ui_summary_status TEXT NOT NULL DEFAULT '',
-                        ui_title TEXT DEFAULT '',
-                        ui_title_model TEXT DEFAULT '',
-                        ui_title_status TEXT DEFAULT '',
-                        assistant_preview TEXT DEFAULT '',
-                        changed_files_json TEXT DEFAULT '',
-                        sub_steps_json TEXT DEFAULT '',
-                        is_review INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
-                    CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts ON engine_usage_records(project_id, finished_ts DESC);
-                    CREATE INDEX IF NOT EXISTS idx_engine_usage_started_ts ON engine_usage_records(started_ts DESC);
-                    CREATE INDEX IF NOT EXISTS idx_engine_usage_running ON engine_usage_records(finished_ts) WHERE status='running';
-                    CREATE TABLE IF NOT EXISTS engine_live_prompts(
-                        job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
-                    );
-                    {hud_rev_triggers}
-                    DROP INDEX IF EXISTS idx_activity_chat_id;
-                    PRAGMA user_version = 2;
-                    COMMIT;
-                """)
+                db.executescript(_SCHEMA_BASE_DDL)
                 turn_binding.ensure_tables(db)
+                plan_store.ensure_tables(db)
                 db.commit()
+                db.executescript(_hud_rev_trigger_ddl())
                 usage_cols = {row[1] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()}
                 for col, ddl in (("sub_steps_json", "TEXT DEFAULT ''"), ("is_review", "INTEGER NOT NULL DEFAULT 0")):
                     if col not in usage_cols:
                         db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {col} {ddl}")
-                if cur_user_ver < 2:
+                if cur_user_ver < 4:
                     db.execute("PRAGMA optimize")
                 schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
             new_key = _sqlite_file_key(self.path)

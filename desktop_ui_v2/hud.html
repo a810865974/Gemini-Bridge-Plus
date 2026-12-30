@@ -100,16 +100,53 @@
     </header>
 
     <section class="hud-approvals hidden" id="hud-approvals"></section>
+    <section class="hud-plan-pending-strip hidden" id="hud-plan-pending-strip"></section>
+
+    <nav class="hud-tab-bar" id="hud-tab-bar" role="tablist" aria-label="HUD Tabs">
+      <div class="hud-tab-slot hud-ops-tab-wrap" id="hud-ops-tab-wrap">
+        <button type="button" class="hud-tab-btn is-active" id="hud-tab-ops" role="tab" aria-selected="true" aria-haspopup="listbox" aria-expanded="false" data-hud-tab="ops">
+          <span class="hud-ops-tab-label" id="hud-ops-tab-label">执行动态</span>
+          <span class="hud-ops-tab-caret" id="hud-ops-tab-caret" aria-hidden="true">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
+          </span>
+        </button>
+        <div class="hud-ops-tab-menu" id="hud-ops-tab-menu" role="listbox" aria-label="执行动态筛选">
+          <button type="button" class="hud-ops-tab-opt is-active" role="option" aria-selected="true" data-ops-filter-opt="all">
+            <span class="hud-ops-tab-opt-label" data-i18n="hud.filterOps">执行动态</span>
+            <span class="hud-ops-tab-opt-check" aria-hidden="true">✓</span>
+          </button>
+          <button type="button" class="hud-ops-tab-opt" role="option" aria-selected="false" data-ops-filter-opt="changes">
+            <span class="hud-ops-tab-opt-label" data-i18n="hud.filterFileChanges">文件改动</span>
+            <span class="hud-ops-tab-opt-check" aria-hidden="true">✓</span>
+          </button>
+        </div>
+      </div>
+      <div class="hud-tab-slot">
+        <button type="button" class="hud-tab-btn" id="hud-tab-plans" role="tab" aria-selected="false" data-hud-tab="plans" title="规划门禁：已关闭">
+          <span class="hud-plan-tab-dot is-off" id="hud-plan-tab-dot" aria-hidden="true"></span>
+          <span data-i18n="hud.tabPlans">规划</span>
+        </button>
+      </div>
+    </nav>
 
     <!-- GROUPED LIVE & RECENT LOCAL OPERATIONS -->
     <section class="hud-pane active" id="hud-pane-ops">
-      <div class="hud-ops-filter-bar" id="hud-ops-filter-bar" role="group" aria-label="Filter operations">
-        <button type="button" class="hud-ops-filter-btn active" data-ops-filter="all" aria-pressed="true"><span data-i18n="hud.filterAll">全部</span> <span class="badge badge-muted hidden" id="hud-ops-count">0</span></button>
-        <button type="button" class="hud-ops-filter-btn" data-ops-filter="changes" aria-pressed="false"><span data-i18n="hud.filterChanges">只看改动</span> <span class="badge badge-muted hidden" id="hud-ops-changes-count">0</span></button>
-      </div>
       <div class="hud-tm-list" id="hud-ops-list">
         <div class="empty-state" data-i18n="hud.noOps">暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。</div>
       </div>
+    </section>
+
+    <!-- PLANS TAB -->
+    <section class="hud-pane" id="hud-pane-plans">
+      <div class="hud-plan-toolbar">
+        <select class="input hud-plan-mode-select" id="hud-plan-mode-select" title="规划门禁模式">
+          <option value="off">门禁：关闭</option>
+          <option value="major">门禁：重要改动</option>
+          <option value="strict">门禁：严格门禁</option>
+        </select>
+        <textarea class="input hud-plan-quick-input" id="hud-plan-quick-input" rows="1" maxlength="600" placeholder="随手记 Bug / 想法，回车存草稿..."></textarea>
+      </div>
+      <div class="hud-tm-list hud-plan-list" id="hud-plan-list"></div>
     </section>
   </div>
 
@@ -187,6 +224,7 @@
   <script src="hud_cards.js"></script>
   <script src="hud_card_marks.js"></script>
   <script src="hud_ai_summary.js"></script>
+  <script src="hud_plan.js"></script>
   <script src="hud.js"></script>
 </body>
 </html>
