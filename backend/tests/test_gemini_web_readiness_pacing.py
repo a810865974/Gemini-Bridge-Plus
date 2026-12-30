@@ -168,5 +168,57 @@ class ReadinessAndFocusTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_mode_menu_none_or_malformed_eval_raises_cdp_error(self):
+        self.enterContext(patch.object(driver, "_human_sleep", AsyncMock()))
+        cdp = Mock()
+        cdp.send = AsyncMock(return_value={})
+        cdp.eval = AsyncMock(side_effect=[{"text": "Fast", "aria": ""}, None])
+        menu = driver._ModeMenu(cdp)
+        with self.assertRaises(CdpError):
+            await menu.models()
+
+        cdp2 = Mock()
+        cdp2.send = AsyncMock(return_value={})
+        cdp2.eval = AsyncMock(side_effect=[True, None])
+        menu2 = driver._ModeMenu(cdp2)
+        with self.assertRaises(CdpError):
+            await menu2.levels()
+
+        cdp3 = Mock()
+        cdp3.eval = AsyncMock(return_value=False)
+        self.assertEqual(await driver._ModeMenu(cdp3).levels(), [])
+
+    async def test_net_tap_disabled_does_not_block_ready_or_submission(self):
+        import os
+        from gemini_bridge.gembridge_ext.gemini_web import net_tap
+
+        with (
+            patch.dict(os.environ, {"GEMINI_WEB_NET_TAP": "0"}),
+            patch.object(driver, "install_net_tap", new=net_tap.install_net_tap),
+            patch.object(driver, "begin_net_tap_turn", new=net_tap.begin_net_tap_turn),
+        ):
+            lease = TabLease("tab-dis", "ws://tab-dis", self.cdp, False, 0.0, 0.0)
+            result = driver.GeminiWebResult(False, "")
+            did_load = await driver._ready(lease, self.cfg, result, new_chat=False)
+            self.assertTrue(did_load)
+
+            cdp_sub = Mock()
+            cdp_sub.eval = AsyncMock(return_value={"x": 10, "y": 10})
+            self.enterContext(patch.object(driver, "_click", AsyncMock()))
+            await driver._dispatch_submission(cdp_sub, "t1", None, self.pool, result)
+
+        with patch.dict(os.environ, {"GEMINI_WEB_NET_TAP": "1"}):
+            lease_fail = TabLease("tab-en", "ws://tab-en", self.cdp, False, 0.0, 0.0)
+            with patch.object(driver, "install_net_tap", AsyncMock(return_value={"installed": False, "error": "boom"})):
+                with self.assertRaises(CdpError):
+                    await driver._ready(lease_fail, self.cfg, driver.GeminiWebResult(False, ""), new_chat=False)
+
+            cdp_fail = Mock()
+            cdp_fail.eval = AsyncMock(return_value={"ok": False})
+            with patch.object(driver, "begin_net_tap_turn", AsyncMock(return_value={"ok": False})):
+                with self.assertRaises(CdpError):
+                    await driver._dispatch_submission(cdp_fail, "t2", None, self.pool, driver.GeminiWebResult(False, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

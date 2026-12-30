@@ -229,7 +229,7 @@ function switchView(view, locate) {
     } else if (view === "checkpoints") {
       refreshCheckpointsAndActivity();
     } else if (view === "settings") {
-      loadConsoleSettings();
+      loadConsoleSettings({ silent: false });
       if (!state.cliCheck && !state.cliChecking) loadCliCheck(false);
     }
   });
@@ -238,6 +238,8 @@ function switchView(view, locate) {
 let consoleSettingsWrite = Promise.resolve();
 let themeRevision = 0;
 let animRevision = 0;
+let consoleSettingsWriteVersion = 0;
+let consoleSettingsReadSeq = 0;
 let lastConsoleSettings = null;
 
 const ANIM_FIELD_MAP = [
@@ -290,15 +292,25 @@ function syncSettingsPills(res) {
   if ("skipSessionTicket" in res) setTogglePill("set-skip-ticket-pill", Boolean(res.skipSessionTicket));
 }
 
-async function loadConsoleSettings({ applySavedTheme = false } = {}) {
+async function loadConsoleSettings({ applySavedTheme = false, silent = true } = {}) {
   const bridge = api();
   if (!bridge || !bridge.get_console_settings) return;
   const revision = themeRevision;
   const animRev = animRevision;
+  const readSeq = ++consoleSettingsReadSeq;
+  const writeVer = consoleSettingsWriteVersion;
+  const fallbackErrMsg = () => (String(state.lang || "").startsWith("en") ? "Failed to load settings" : "加载设置失败");
   try {
     await consoleSettingsWrite;
     const res = await bridge.get_console_settings();
-    if (!res || !res.ok) return;
+    if (!res || !res.ok) {
+      console.error("loadConsoleSettings failed", res?.error || res);
+      if (!silent && readSeq === consoleSettingsReadSeq) {
+        toast(res?.error || fallbackErrMsg(), true);
+      }
+      return;
+    }
+    if (readSeq !== consoleSettingsReadSeq || writeVer !== consoleSettingsWriteVersion) return;
     if (applySavedTheme && revision === themeRevision && res.theme) applyTheme(res.theme);
     if (animRev === animRevision && res.animationPrefs && typeof res.animationPrefs === "object") {
       const savedAnim = window.GBUiCommon?.saveAnimPrefs?.(res.animationPrefs, { persist: false });
@@ -333,14 +345,18 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
       amPrefixEl.value = String(res.autoMentionPrefix || "ArcPilot");
     }
     syncSettingsPills(res);
-  } catch (_e) {
-    // ignore
+  } catch (err) {
+    console.error("loadConsoleSettings failed", err);
+    if (!silent && readSeq === consoleSettingsReadSeq) {
+      toast(err?.message || fallbackErrMsg(), true);
+    }
   }
 }
 
 async function saveConsoleSettings(patch) {
   const bridge = api();
   if (!bridge || !bridge.save_console_settings) return;
+  consoleSettingsWriteVersion++;
   try {
     const write = consoleSettingsWrite.then(() => bridge.save_console_settings(patch));
     consoleSettingsWrite = write.catch(() => {});

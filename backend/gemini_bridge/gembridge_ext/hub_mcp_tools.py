@@ -864,7 +864,7 @@ def _register_scout_tools(ctx, state: Path) -> None:
         include_evidence: bool = False,
         scout_id: str = "", wait_sec: int = DEFAULT_WAIT_SEC,
     ) -> dict[str, Any]:
-        """并发只读侦察项目。explore 广扫定位，verify 核查具体主张。按独立方向拆分 questions，向配置网关发送脱敏片段。超时将 scoutId 传入 scout_id 续等。"""
+        """并发只读侦察。explore 定位代码、追溯讨论，verify 核查主张。按方向拆分 questions，向配置网关发送脱敏片段。超时将 scoutId 传入 scout_id 续等。"""
         pid, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_scout_impl, root, state, pid, question=question, questions=questions,

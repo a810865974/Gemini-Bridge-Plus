@@ -1063,7 +1063,7 @@ class Store(NoteRouting):
     def finish(self, db, row, status, summary, result=None, log=None, **call_context):
         db.execute(
             """UPDATE approvals SET status=?,result=?,
-               impact=coalesce(json_extract(snapshot,'$.displayImpact'),impact),
+               impact=coalesce(CASE WHEN json_valid(snapshot) THEN json_extract(snapshot,'$.displayImpact') ELSE NULL END,impact),
                args=NULL,snapshot=NULL WHERE id=?""",
             (status, result, row["id"]),
         )
@@ -1159,41 +1159,58 @@ class Store(NoteRouting):
         return aid
 
     @staticmethod
+    def _safe_json(raw, expected_type, default):
+        if not raw:
+            return default() if callable(default) else default
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return default() if callable(default) else default
+        if not isinstance(parsed, expected_type):
+            return default() if callable(default) else default
+        return parsed
+
+    @staticmethod
     def item(row):
+        targets = Store._safe_json(row["targets"], list, list)
+        cwd = str(targets[0]) if targets and targets[0] is not None else ""
+        impact = row["display_impact"] if row["display_impact"] is not None else row["impact"]
         item = {
             "id": row["id"],
             "connectionId": row["cid"],
             "source": row["label"],
             "action": row["action"],
             "projectId": row["project"],
-            "targets": json.loads(row["targets"]),
+            "targets": targets,
             "diff": row["diff"],
-            "impact": row["display_impact"] if row["display_impact"] is not None else row["impact"],
+            "impact": impact,
             "createdAt": stamp(row["created"]),
             "expiresAt": stamp(row["expires"]),
             "status": "running" if row["status"] == "approved" else row["status"],
         }
         if row["status"] == "pending":
-            item["allowOptions"] = json.loads(row["allow_options"] or "[]")
+            item["allowOptions"] = Store._safe_json(row["allow_options"], list, list)
         if row["action"] == "run_command" and row["args"]:
-            command = json.loads(row["args"])["command"]
-            item.update(command=command, cwd=item["targets"][0], risk="normal" if command_prefix(command) else "high")
+            parsed_args = Store._safe_json(row["args"], dict, dict)
+            raw_cmd = parsed_args.get("command")
+            command = raw_cmd if isinstance(raw_cmd, str) else ""
+            risk = "normal" if (command and command_prefix(command)) else "high"
+            item.update(command=command, cwd=cwd, risk=risk)
             if row["reply_notice"]:
-                item["impact"] += " · " + row["reply_notice"]
+                item["impact"] = f'{item["impact"]} · {row["reply_notice"]}' if item["impact"] else str(row["reply_notice"])
         elif row["action"] == "run_checks" and row["args"]:
-            commands = json.loads(row["args"]).get("commands") or []
+            parsed_args = Store._safe_json(row["args"], dict, dict)
+            raw_cmds = parsed_args.get("commands")
+            commands = raw_cmds if isinstance(raw_cmds, list) else []
             joined = "\n".join(str(c).strip() for c in commands if str(c).strip())
-            risk = "normal" if (commands and all(command_prefix(str(c)) for c in commands)) else "high"
-            item.update(command=joined, commands=commands, cwd=item["targets"][0], risk=risk)
+            risk = "normal" if (commands and all(isinstance(c, str) and command_prefix(c) for c in commands)) else "high"
+            item.update(command=joined, commands=commands, cwd=cwd, risk=risk)
             if row["reply_notice"]:
-                item["impact"] += " · " + row["reply_notice"]
+                item["impact"] = f'{item["impact"]} · {row["reply_notice"]}' if item["impact"] else str(row["reply_notice"])
         if "ai_review" in row.keys() and row["ai_review"]:
-            try:
-                parsed_review = json.loads(row["ai_review"])
-                if isinstance(parsed_review, dict):
-                    item["aiReview"] = parsed_review
-            except ValueError:
-                pass
+            parsed_review = Store._safe_json(row["ai_review"], dict, None)
+            if parsed_review is not None:
+                item["aiReview"] = parsed_review
         return item
 
     def decide(self, aid, decision, cid=None, *, instance=None, session=None):
@@ -1208,9 +1225,11 @@ class Store(NoteRouting):
             raise Problem("invalid_decision", self._text("approval.invalid_decision"))
         with self.tx() as db:
             self.expire(db)
-            query = """SELECT a.*,json_extract(a.snapshot,'$.replyNotice') AS reply_notice,
-                              json_extract(a.snapshot,'$.displayImpact') AS display_impact,
-                              json_extract(a.snapshot,'$.aiReview') AS ai_review,c.label
+            query = """SELECT a.*,
+                              CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.replyNotice') ELSE NULL END AS reply_notice,
+                              CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.displayImpact') ELSE NULL END AS display_impact,
+                              CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.aiReview') ELSE NULL END AS ai_review,
+                              c.label
                        FROM approvals a JOIN connections c ON c.id=a.cid WHERE a.id=?"""
             row = db.execute(query, (aid,)).fetchone()
             if not row or (cid is not None and not self.approval_accessible(db, row, cid, session=session)) or (
@@ -1246,7 +1265,7 @@ class Store(NoteRouting):
         if revision != row["revision"]:
             raise Problem("revision_conflict", self._text("approval.policy_changed"))
 
-        snapshot = json.loads(row["snapshot"])
+        snapshot = self._safe_json(row["snapshot"], dict, None)
         if not isinstance(snapshot, dict) or not snapshot.get("permissions"):
             raise Problem(
                 "approval_refresh_required",
@@ -1257,7 +1276,9 @@ class Store(NoteRouting):
 
         changed = []
         if row["action"] == "run_command":
-            command = json.loads(row["args"])["command"]
+            parsed_args = self._safe_json(row["args"], dict, dict)
+            raw_cmd = parsed_args.get("command")
+            command = raw_cmd if isinstance(raw_cmd, str) else ""
             policy = {
                 **dict.fromkeys(KEYS, "deny"), "connectionId": cid, "tasks": {},
                 "plugins": {}, "command": "ask", "commandAllowPrefixes": [], **policy,
@@ -1538,8 +1559,10 @@ class Store(NoteRouting):
         items, size, last = [], 0, None
         sel = (
             "SELECT a.rowid AS seq,a.id,a.cid,a.project,a.action,a.targets,a.diff,a.impact,a.created,a.expires,a.status,"
-            "json_extract(a.snapshot,'$.replyNotice') AS reply_notice,json_extract(a.snapshot,'$.displayImpact') AS display_impact,"
-            "json_extract(a.snapshot,'$.allowOptions') AS allow_options,json_extract(a.snapshot,'$.aiReview') AS ai_review,"
+            "CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.replyNotice') ELSE NULL END AS reply_notice,"
+            "CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.displayImpact') ELSE NULL END AS display_impact,"
+            "CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.allowOptions') ELSE NULL END AS allow_options,"
+            "CASE WHEN json_valid(a.snapshot) THEN json_extract(a.snapshot,'$.aiReview') ELSE NULL END AS ai_review,"
             "CASE WHEN a.action IN ('run_command','run_checks') THEN a.args END AS args,c.label "
             "FROM approvals a JOIN connections c ON c.id=a.cid"
         )
@@ -1552,8 +1575,12 @@ class Store(NoteRouting):
         }
         top = sorted(merged.values(), key=lambda r: (r["status"] in ("pending", "approved", "running"), float(r["created"] or 0.0)), reverse=True)[:80]
         for row in sorted((r for r in top if int(r["seq"]) < bound), key=lambda r: int(r["seq"]), reverse=True):
-            item = self.item(row)
-            size += len(json.dumps(item))
+            try:
+                item = self.item(row)
+                size += len(json.dumps(item))
+            except Exception:
+                logger.warning("Skipping corrupt approval row id=%s", row["id"] if "id" in row.keys() else None, exc_info=True)
+                continue
             if size > 800_000 and items:
                 return {"items": items, "nextCursor": last}
             items.append(item)

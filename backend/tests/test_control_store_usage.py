@@ -409,3 +409,79 @@ class StoreCacheAndActivityIndexTests(unittest.TestCase):
             finally:
                 store.close()
                 control_store.clear_store_cache(db_path)
+
+
+class CorruptApprovalIsolationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Store(Path(tmp.name) / "approvals.db", persistent_pool=False)
+        self.addCleanup(self.store.close)
+
+    def test_approvals_isolates_corrupt_targets_args_and_snapshot(self):
+        now = 2_000_000_000.0
+        with self.store.tx() as db:
+            db.execute("INSERT INTO connections(id, label) VALUES ('c1', 'Chrome')")
+            db.executemany(
+                "INSERT INTO approvals(id, instance, cid, project, action, targets, impact, diff, args, snapshot, "
+                "revision, created, expires, status) VALUES (?, 'i1', 'c1', 'p1', ?, ?, 'imp', '', ?, ?, 1, ?, ?, 'pending')",
+                [
+                    ("a_cmd_bad", "run_command", "{bad-json", "{bad-args", "{bad-snap", now - 3, now + 600),
+                    ("a_chk_bad", "run_checks", "[]", '{"commands": "not-a-list"}', '{"allowOptions": "bad"}', now - 2, now + 600),
+                    ("a_ok", "write_file", '["src/a.py"]', None, '{"allowOptions": ["allow_once"]}', now - 1, now + 600),
+                ],
+            )
+        page = self.store.approvals()
+        by_id = {it["id"]: it for it in page["items"]}
+        self.assertEqual(set(by_id), {"a_cmd_bad", "a_chk_bad", "a_ok"})
+        self.assertEqual(by_id["a_cmd_bad"]["targets"], [])
+        self.assertEqual(by_id["a_cmd_bad"]["cwd"], "")
+        self.assertEqual(by_id["a_cmd_bad"]["risk"], "high")
+        self.assertEqual(by_id["a_chk_bad"]["cwd"], "")
+        self.assertEqual(by_id["a_chk_bad"]["commands"], [])
+        self.assertEqual(by_id["a_chk_bad"]["risk"], "high")
+        self.assertEqual(by_id["a_chk_bad"]["allowOptions"], [])
+        self.assertEqual(by_id["a_ok"]["targets"], ["src/a.py"])
+        self.assertEqual(by_id["a_ok"]["allowOptions"], ["allow_once"])
+
+        real_item = Store.item
+
+        def flaky_item(row):
+            if row["id"] == "a_cmd_bad":
+                raise RuntimeError("boom")
+            return real_item(row)
+
+        with patch.object(Store, "item", side_effect=flaky_item):
+            page2 = self.store.approvals()
+        self.assertEqual({it["id"] for it in page2["items"]}, {"a_chk_bad", "a_ok"})
+
+        denied = self.store.decide("a_cmd_bad", "deny")
+        self.assertEqual(denied["status"], "denied")
+
+        with self.store.tx() as db:
+            db.execute(
+                "INSERT INTO approvals(id, instance, cid, project, action, targets, impact, diff, args, snapshot, "
+                "revision, created, expires, status) VALUES ('a_exp_bad', 'i1', 'c1', 'p1', 'run_command', "
+                "'{bad', 'imp', '', '{bad', '{bad-snap', 1, 1.0, 2.0, 'pending')",
+            )
+            self.store.expire(db)
+        with self.store.read_snapshot() as db:
+            exp_status = db.execute("SELECT status FROM approvals WHERE id='a_exp_bad'").fetchone()["status"]
+        self.assertEqual(exp_status, "expired")
+
+    def test_native_host_dispatch_catches_index_and_attribute_errors(self):
+        from gemini_bridge import native_host
+
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            (directory / "control.sqlite3").write_bytes(b"")
+            for exc in (IndexError("bad index"), AttributeError("bad attr")):
+                fake_store = Mock()
+                fake_store.approvals.side_effect = exc
+                with (
+                    patch.object(native_host, "health", return_value=("i1", {})),
+                    patch.object(native_host, "Store", return_value=fake_store),
+                ):
+                    reply = native_host.dispatch({"v": 1, "op": "approvals.list"}, directory=directory)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["error"]["code"], "invalid_request")

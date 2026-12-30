@@ -23,20 +23,44 @@ class Logind:
     def __init__(self, bus="--system"):
         self.bus = bus  # Only the offline tests inject a private D-Bus address.
 
-    def _bus(self, op, member, *args):
+    def _bus(self, op, member, *args, expect_data=True):
         result = subprocess.run(
             ["/usr/bin/busctl", self.bus, "--allow-interactive-authorization=no", "--timeout=4s",
              "--json=short", op, DEST, OBJ, IFACE, member, *args],
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, capture_output=True, text=True, timeout=5)
         if result.returncode:
             raise RuntimeError(result.stderr.strip()[:400] or f"{member}: D-Bus rejected the request")
-        return json.loads(result.stdout)["data"] if result.stdout.strip() else None
+        raw = (result.stdout or "").strip()
+        if not raw:
+            if expect_data:
+                raise RuntimeError(f"{member}: empty D-Bus response")
+            return None
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"{member}: invalid D-Bus JSON response") from exc
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise RuntimeError(f"{member}: malformed D-Bus response")
+        return payload["data"]
 
     def capabilities(self):
-        caps = {a: self._bus("call", "Can" + m)[0] for a, m in METHOD.items()}
-        blocks = self._bus("get-property", "BlockInhibited").split(":")
-        busy = (self._bus("get-property", "PreparingForShutdown") or
-                self._bus("get-property", "PreparingForSleep") or self._bus("get-property", "ScheduledShutdown")[0])
+        caps = {}
+        for a, m in METHOD.items():
+            val = self._bus("call", "Can" + m)
+            if not isinstance(val, (list, tuple)) or not val or not isinstance(val[0], str):
+                raise RuntimeError(f"Can{m}: unexpected D-Bus response")
+            caps[a] = val[0]
+        raw_blocks = self._bus("get-property", "BlockInhibited")
+        if not isinstance(raw_blocks, str):
+            raise RuntimeError("BlockInhibited: unexpected D-Bus response")
+        blocks = raw_blocks.split(":")
+        busy = bool(self._bus("get-property", "PreparingForShutdown") or
+                    self._bus("get-property", "PreparingForSleep"))
+        if not busy:
+            sched = self._bus("get-property", "ScheduledShutdown")
+            if not isinstance(sched, (list, tuple)) or not sched:
+                raise RuntimeError("ScheduledShutdown: unexpected D-Bus response")
+            busy = bool(sched[0])
         result = {}
         for a, cap in caps.items():
             reason = (f"logind authorization: {cap}" if cap != "yes" else
@@ -46,7 +70,7 @@ class Logind:
         return result
 
     def submit(self, action):
-        self._bus("call", METHOD[action], "b", "false")
+        self._bus("call", METHOD[action], "b", "false", expect_data=False)
 
 
 def boot_seconds():
@@ -87,9 +111,22 @@ class PowerQueue:
                 if self.current["action"] == action and owner == self.owner:
                     return self._snapshot()  # Retries do not shorten or restart the countdown.
                 raise ValueError("A different power request is pending. Cancel it explicitly first.")
-            cap = self.backend.capabilities()[action]
-            if not cap["allowed"]:
-                raise ValueError(cap["reason"])
+        try:
+            caps = self.backend.capabilities()
+            cap = caps[action] if isinstance(caps, dict) and action in caps else None
+            if not isinstance(cap, dict) or "allowed" not in cap:
+                raise RuntimeError(f"Unexpected capabilities payload for {action}")
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("Cannot reach logind: " + str(exc)) from exc
+        if not cap["allowed"]:
+            raise ValueError(cap.get("reason") or f"{action} is not allowed")
+        with self.lock:
+            if self.closed:
+                raise ValueError("Gemini Bridge is stopping.")
+            if self.current and self.current["state"] in ("pending", "dispatching"):
+                if self.current["action"] == action and owner == self.owner:
+                    return self._snapshot()  # Retries do not shorten or restart the countdown.
+                raise ValueError("A different power request is pending. Cancel it explicitly first.")
             rid = secrets.token_hex(8)
             self.current = {"request_id": rid, "action": action, "state": "pending",
                             "_deadline": self.clock() + self.grace,

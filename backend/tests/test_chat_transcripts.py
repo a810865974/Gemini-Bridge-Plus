@@ -214,6 +214,22 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             self.assertEqual(len(by_title), 1)
             self.assertEqual(by_title[0]["chat_id"], "chat_2")
 
+            by_multi = search_turns(state_dir, query="WAL 加锁")
+            self.assertEqual(len(by_multi), 1)
+            self.assertEqual(by_multi[0]["chat_id"], "chat_1")
+            self.assertEqual(search_turns(state_dir, query="WAL hostQuotaEnabled"), [])
+
+            update_turn_summary(state_dir, by_title[0]["id"], "摘要补充关键词 SSOT_ANCHOR")
+            by_summary = search_turns(state_dir, query="折叠卡片 SSOT_ANCHOR")
+            self.assertEqual(len(by_summary), 1)
+            self.assertEqual(by_summary[0]["chat_id"], "chat_2")
+
+            with self.assertRaises(ValueError):
+                search_turns(state_dir, query="t1 t2 t3 t4 t5 t6 t7 t8 t9")
+            too_many = search_chat_log(state_dir, query="t1 t2 t3 t4 t5 t6 t7 t8 t9", chat_id="chat_1")
+            self.assertFalse(too_many["ok"])
+            self.assertEqual(too_many["error"], "too_many_terms")
+
             by_group = search_turns(state_dir, task_group_id="tg_alpha", limit=10)
             self.assertEqual(len(by_group), 2)
             self.assertGreater(by_group[0]["id"], by_group[1]["id"])
@@ -633,7 +649,7 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
             state_dir = Path(tmp)
             called = threading.Event()
             with patch(
-                "gemini_bridge.gembridge_ext.multi_engine.delegate_guard._run_host_quota_refresh",
+                "gemini_bridge.gembridge_ext.multi_engine.pilot_policy._run_host_quota_refresh",
                 side_effect=lambda _base: called.set(),
             ):
                 save_multi_engine_config(

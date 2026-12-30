@@ -711,5 +711,93 @@ class InstallScriptsTests(unittest.TestCase):
         self.assertIn("--spider", fn_body)
 
 
+class Round4BoundaryFixesTests(unittest.TestCase):
+    def test_cli_empty_dir_does_not_mutate_default_and_read_json_deepcopies(self):
+        from gemini_bridge import cli, settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg1 = cli.config(root / "dir_a")
+            cfg1["default"] = "demo"
+            cfg1["projects"]["demo"] = {"root": "/tmp/demo"}
+            cfg2 = cli.config(root / "dir_b")
+            self.assertEqual(cfg2, {"default": None, "projects": {}})
+            self.assertEqual(cli.EMPTY, {"default": None, "projects": {}})
+
+            shared = {"nested": [1, 2]}
+            loaded = settings.read_json(root / "missing.json", shared)
+            loaded["nested"].append(3)
+            self.assertEqual(shared, {"nested": [1, 2]})
+
+    def test_logind_empty_or_malformed_response_raises_runtime_error_and_submit_allows_empty(self):
+        from gemini_bridge import power_tools
+
+        logind = power_tools.Logind()
+        for stdout in ("", "   ", "{}", "not-json"):
+            with patch.object(
+                power_tools.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=0, stdout=stdout, stderr=""),
+            ):
+                with self.assertRaises(RuntimeError):
+                    logind._bus("call", "CanPowerOff")
+        with patch.object(
+            power_tools.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=0, stdout='{"data": []}', stderr=""),
+        ):
+            with self.assertRaises(RuntimeError):
+                logind.capabilities()
+        with patch.object(
+            power_tools.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+        ):
+            logind.submit("shutdown")
+
+    def test_power_queue_request_unblocked_and_converts_backend_errors(self):
+        import threading
+        from gemini_bridge import power_tools
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowBackend:
+            def capabilities(self):
+                entered.set()
+                release.wait(2.0)
+                return {"shutdown": {"allowed": True, "reason": None}, "suspend": {"allowed": True, "reason": None}}
+
+            def submit(self, _action):
+                pass
+
+        queue = power_tools.PowerQueue(SlowBackend(), grace=60, clock=lambda: 100.0)
+        self.addCleanup(queue.close)
+        err_box: list[BaseException] = []
+
+        def _do_request():
+            try:
+                queue.request("shutdown", owner="c1")
+            except BaseException as exc:  # pragma: no cover
+                err_box.append(exc)
+
+        t = threading.Thread(target=_do_request)
+        t.start()
+        self.assertTrue(entered.wait(2.0))
+        self.assertTrue(queue.lock.acquire(timeout=0.5))
+        queue.lock.release()
+        release.set()
+        t.join(2.0)
+        self.assertEqual(err_box, [])
+
+        class BrokenBackend:
+            def capabilities(self):
+                raise RuntimeError("busctl empty")
+
+        bad_queue = power_tools.PowerQueue(BrokenBackend(), grace=60, clock=lambda: 100.0)
+        with self.assertRaisesRegex(ValueError, "Cannot reach logind"):
+            bad_queue.request("shutdown", owner="c1")
+
+
 if __name__ == "__main__":
     unittest.main()

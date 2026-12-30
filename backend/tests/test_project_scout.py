@@ -331,3 +331,53 @@ class ProjectScoutTests(unittest.TestCase):
         self.assertIn("只读项目侦察员", captured[0])
         self.assertIn("只读反证核验员", captured[1])
         self.assertIn("成立 / 推翻 / 部分成立", captured[1])
+
+    def test_chat_log_search_redacts_before_truncating_and_caps_output(self):
+        schema_map = {item["function"]["name"]: item["function"] for item in SCOUT_TOOL_SCHEMAS}
+        self.assertIn("chat_log_search", schema_map)
+        self.assertNotIn("chat_id", schema_map["chat_log_search"]["parameters"]["properties"])
+        secret = "sk-secret-boundary-token-99999"
+        long_asst = ("A" * 790) + secret + " 命中关键词 " + ("B" * 900)
+        turns = [
+            dict(chat_id="c1", user_text="查一下 命中关键词", ai_summary="摘要", assistant_text=long_asst, created_ts=1798500000.0),
+        ] * 10
+        with (
+            patch.object(project_scout_tools.chat_transcripts, "search_chat_log", return_value=dict(ok=True, count=len(turns), turns=turns)),
+            patch.object(project_scout_tools, "_chat_belongs_to_project", return_value=True),
+            patch.object(redactor, "redact_text", side_effect=lambda text, **kw: text.replace(secret, "[REDACTED]")),
+        ):
+            out = self.execute("chat_log_search", dict(query="命中关键词", limit=8))
+        self.assertIn("chat_id=c1", out)
+        self.assertIn("命中关键词", out)
+        self.assertNotIn(secret, out)
+        self.assertLessEqual(len(out), project_scout_tools._MAX_CHAT_OUTPUT_CHARS + 120)
+        self.assertEqual(self.execute("chat_log_search", dict(query="")), "NO_MATCH")
+
+        with patch.object(project_scout_tools.chat_transcripts, "search_chat_log", return_value=dict(ok=False, error="no_active_chat", count=0, turns=[])):
+            self.assertEqual(self.execute("chat_log_search", dict(query="命中关键词")), "NO_ACTIVE_CHAT")
+        with (
+            patch.object(project_scout_tools.chat_transcripts, "search_chat_log", return_value=dict(ok=True, count=1, turns=turns[:1])),
+            patch.object(project_scout_tools, "_chat_belongs_to_project", return_value=False),
+        ):
+            self.assertEqual(self.execute("chat_log_search", dict(query="命中关键词")), "CHAT_PROJECT_MISMATCH")
+
+        import sqlite3
+        from contextlib import closing
+        ctrl = self.state / "control.sqlite3"
+        with closing(sqlite3.connect(ctrl)) as conn:
+            conn.execute("CREATE TABLE activity (chat_id TEXT, project TEXT)")
+            conn.executemany(
+                "INSERT INTO activity (chat_id, project) VALUES (?, ?)",
+                [
+                    ("chat_only_a", "proj_a"),
+                    ("chat_only_b", "proj_b"),
+                    ("chat_mixed", "proj_a"),
+                    ("chat_mixed", "proj_b"),
+                ],
+            )
+            conn.commit()
+        self.assertTrue(project_scout_tools._chat_belongs_to_project(self.state, "chat_only_a", "proj_a"))
+        self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "chat_only_b", "proj_a"))
+        self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "chat_mixed", "proj_a"))
+        self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "chat_only_a", ""))
+        self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "", "proj_a"))

@@ -34,14 +34,18 @@ SSH_TUNNEL_URL = re.compile(rb"https://[a-z0-9-]+\.(?:lhr\.life|localhost\.run)(
 SSH_TUNNEL_HOST = re.compile(r'(?:^|[\s"])(?:[\w-]+@)?localhost\.run(?:$|[\s"])', re.IGNORECASE)
 
 
+def _empty_registry():
+    return {"default": None, "projects": {}}
+
+
 def config(directory):
-    return read_json(directory / "projects.json", EMPTY)
+    return read_json(directory / "projects.json", _empty_registry())
 
 
 def init(directory):
     path = directory / "projects.json"
     if not path.exists():
-        write_json(path, EMPTY)
+        write_json(path, _empty_registry())
     print(directory)
 
 

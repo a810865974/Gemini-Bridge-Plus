@@ -146,7 +146,10 @@ def search_chat_log(state_dir: Path, query: str = "", chat_id: str = "", limit: 
         cid = str(cached.get("chatId") or "").strip()
     if not cid:
         return {"ok": False, "error": "no_active_chat", "count": 0, "turns": []}
-    rows = search_turns(state_dir, query, chat_id=cid, limit=limit)
+    try:
+        rows = search_turns(state_dir, query, chat_id=cid, limit=limit)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "count": 0, "turns": []}
     fields = ("chat_id", "user_text", "assistant_text", "ai_summary", "created_ts")
     return {"ok": True, "count": len(rows), "turns": [{k: r[k] for k in fields} for r in rows]}
 
@@ -328,11 +331,16 @@ def search_turns(
         params.append(clean_group_id)
     clean_query = str(query or "").strip()
     if clean_query:
-        pattern = f"%{_escape_like(clean_query)}%"
-        clauses.append(
-            "(user_text LIKE ? ESCAPE '\\' OR assistant_text LIKE ? ESCAPE '\\' OR chat_title LIKE ? ESCAPE '\\')"
-        )
-        params.extend([pattern, pattern, pattern])
+        tokens = list(dict.fromkeys(clean_query.split()))
+        if len(tokens) > 8:
+            raise ValueError("too_many_terms")
+        for token in tokens:
+            pattern = f"%{_escape_like(token)}%"
+            clauses.append(
+                "(user_text LIKE ? ESCAPE '\\' OR assistant_text LIKE ? ESCAPE '\\' "
+                "OR ai_summary LIKE ? ESCAPE '\\' OR chat_title LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern, pattern, pattern, pattern])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with closing(_reader(db)) as conn:

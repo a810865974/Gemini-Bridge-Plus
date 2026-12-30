@@ -326,6 +326,50 @@ class TestGeminiWebPersistentLoop(unittest.TestCase):
         self.assertEqual(r2["errorKind"], "cancelled")
         self.assertEqual(ask_loops, [web_loop, web_loop])
 
+    def test_job_registry_and_session_store_copy_isolation(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.session_store import SessionStore
+
+        reg = JobRegistry()
+        raw_job = {
+            "jobId": "j_iso",
+            "engine": "codex",
+            "status": "completed",
+            "projectId": "p1",
+            "createdTs": 1.0,
+            "changedFiles": ["a.py"],
+            "liveChangedFiles": [{"path": "a.py", "state": "edited"}],
+            "tokenUsage": {"input": 10, "nested": {"k": 1}},
+        }
+        reg.register_job("j_iso", raw_job, asyncio.Event(), asyncio.Event())
+
+        listed = reg.list_jobs()
+        listed[0]["changedFiles"].append("mutated.py")
+        listed[0]["liveChangedFiles"][0]["state"] = "mutated_list"
+        listed[0]["tokenUsage"]["nested"]["k"] = 777
+        self.assertEqual(raw_job["changedFiles"], ["a.py"])
+        self.assertEqual(raw_job["liveChangedFiles"][0]["state"], "edited")
+        self.assertEqual(raw_job["tokenUsage"]["nested"]["k"], 1)
+
+        snap = reg.get_job("j_iso")
+        self.assertIsNotNone(snap)
+        snap["changedFiles"].append("mutated2.py")
+        snap["liveChangedFiles"][0]["state"] = "broken"
+        snap["tokenUsage"]["nested"]["k"] = 999
+        self.assertEqual(raw_job["changedFiles"], ["a.py"])
+        self.assertEqual(raw_job["liveChangedFiles"][0]["state"], "edited")
+        self.assertEqual(raw_job["tokenUsage"]["nested"]["k"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            entry = {"turnCount": 1, "meta": {"tags": ["a"]}}
+            store.save_session_entry("c1", entry)
+            entry["meta"]["tags"].append("external_write")
+
+            got = store.get_session_entry("c1")
+            self.assertEqual(got, {"turnCount": 1, "meta": {"tags": ["a"]}})
+            got["meta"]["tags"].append("external_read")
+            self.assertEqual(store.get_session_entry("c1"), {"turnCount": 1, "meta": {"tags": ["a"]}})
+
 
 if __name__ == "__main__":
     unittest.main()

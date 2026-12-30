@@ -5,10 +5,11 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from fnmatch import fnmatch
 from pathlib import Path
 
-from . import project_memory_ops, redactor
+from . import chat_transcripts, project_memory_ops, redactor
 from .config import is_link_or_junction
 from .path_rules import IGNORED_DIRS, is_sensitive_credential_name
 
@@ -23,6 +24,9 @@ _MAX_LINE_DISPLAY_CHARS = 4096
 _MAX_SEARCH_MATCHES = 300
 _MAX_TOOL_OUTPUT_CHARS = 100_000
 _MAX_LIST_FILES = 2000
+_MAX_CHAT_ASSISTANT_CHARS = 800
+_MAX_CHAT_FIELD_CHARS = 300
+_MAX_CHAT_OUTPUT_CHARS = 6000
 
 
 def _schema(name: str, description: str, properties: dict, *required: str) -> dict:
@@ -35,11 +39,15 @@ def _schema(name: str, description: str, properties: dict, *required: str) -> di
 _STRING = {"type": "string"}
 _DIR = {"type": "string", "default": "."}
 SCOUT_TOOL_SCHEMAS = [
-    _schema("project_memory_read", "只读项目记忆：overview 看模块目录，module 需 module_id，search 需 query 查历史记录。", {
+    _schema("project_memory_read", "只读项目记忆：overview 看模块目录，module 需 module_id，search 需 query 查记忆摘要。", {
         "view": dict(type="string", enum=["overview", "module", "search"], default="overview"),
         "module_id": _STRING,
         "query": _STRING,
     }),
+    _schema("chat_log_search", "检索当前活跃对话（限本项目）的原始记录。仅追溯历史讨论、决策或规划且记忆摘要不足时使用，可分关键词检索；纯代码定位、断链排查禁用。", {
+        "query": _STRING,
+        "limit": dict(type="integer", default=5),
+    }, "query"),
     _schema("list_files", "递归列出源码相对路径，pattern 为 glob。", {
         "subdir": _DIR, "pattern": _STRING,
     }),
@@ -152,6 +160,107 @@ def _memory(state: Path, pid: str, args: dict) -> str:
     return "EMPTY_MEMORY"
 
 
+def _chat_snippet(text: str, query: str, limit: int) -> str:
+    clean = text.strip()
+    if len(clean) <= limit:
+        return clean
+    low = clean.lower()
+    idx = low.find(query.lower()) if query else -1
+    if idx < 0 and query:
+        hits = [pos for tok in dict.fromkeys(query.lower().split()) if (pos := low.find(tok)) >= 0]
+        idx = min(hits) if hits else -1
+    if idx < 0:
+        return clean[:limit] + "..."
+    start = max(0, idx - limit // 3)
+    end = min(len(clean), start + limit)
+    if end == len(clean):
+        start = max(0, end - limit)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(clean) else ""
+    return f"{prefix}{clean[start:end]}{suffix}"
+
+
+def _chat_belongs_to_project(state: Path, chat_id: str, project_id: str) -> bool:
+    cid = str(chat_id or "").strip()
+    pid = str(project_id or "").strip()
+    if not cid or not pid:
+        return False
+    import sqlite3
+    from contextlib import closing
+    control_db = state / "control.sqlite3"
+    if control_db.is_file():
+        try:
+            with closing(sqlite3.connect(f"file:{control_db}?mode=ro", uri=True, timeout=2.0)) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT project FROM activity WHERE chat_id=? AND project!=''",
+                    (cid,),
+                ).fetchall()
+                projects = {str(r[0]) for r in rows if r and r[0]}
+                if projects:
+                    return projects == {pid}
+        except sqlite3.Error:
+            pass
+    try:
+        from .project_memory_store import resolve_scope
+        scope, _ = resolve_scope(state, pid)
+        mem_db = state / "project_memory" / scope / "memory.sqlite3"
+        if mem_db.is_file():
+            with closing(sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True, timeout=2.0)) as conn:
+                hit = conn.execute("SELECT 1 FROM memory_cycles WHERE chat_id=? LIMIT 1", (cid,)).fetchone()
+                if hit is not None:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _chat_log(state: Path, project_id: str, args: dict) -> str:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return ""
+    limit = max(1, min(8, int(args.get("limit") or 5)))
+    res = chat_transcripts.search_chat_log(state, query=query, limit=limit)
+    if not isinstance(res, dict):
+        return ""
+    if not res.get("ok"):
+        err = str(res.get("error") or "")
+        if err == "no_active_chat":
+            return "NO_ACTIVE_CHAT"
+        if err == "too_many_terms":
+            return "ERROR: too many keywords (max 8); narrow query"
+        return ""
+    turns = res.get("turns")
+    if not turns:
+        return ""
+    scoped = [row for row in turns if _chat_belongs_to_project(state, str(row.get("chat_id") or ""), project_id)]
+    if not scoped:
+        return "CHAT_PROJECT_MISMATCH"
+    blocks: list[str] = []
+    chars = 0
+    for idx, row in enumerate(scoped, 1):
+        cid = str(row.get("chat_id") or "")
+        ts = row.get("created_ts")
+        stamp = datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M") if ts else ""
+        # Redact full fields before clipping so secrets straddling clip bounds cannot survive.
+        user_t = _chat_snippet(redactor.redact_text(str(row.get("user_text") or ""), state_dir=state), query, _MAX_CHAT_FIELD_CHARS)
+        summary_t = _chat_snippet(redactor.redact_text(str(row.get("ai_summary") or ""), state_dir=state), query, _MAX_CHAT_FIELD_CHARS)
+        asst_t = _chat_snippet(redactor.redact_text(str(row.get("assistant_text") or ""), state_dir=state), query, _MAX_CHAT_ASSISTANT_CHARS)
+        parts = [f"#{idx} chat_id={cid} ts={stamp}"]
+        if user_t:
+            parts.append(f"U: {user_t}")
+        if summary_t:
+            parts.append(f"S: {summary_t}")
+        if asst_t:
+            parts.append(f"A: {asst_t}")
+        block = "\n".join(parts)
+        if blocks and chars + len(block) + 2 > _MAX_CHAT_OUTPUT_CHARS:
+            blocks.append(f"... [truncated at {_MAX_CHAT_OUTPUT_CHARS} chars; narrow query]")
+            break
+        blocks.append(block)
+        chars += len(block) + (2 if len(blocks) > 1 else 0)
+    return "\n\n".join(blocks)
+
+
 def _read(root: Path, name: str, args: dict, blocked_roots) -> str:
     if name == "read_lines":
         path = _checked(root, args["path"], blocked_roots=blocked_roots)
@@ -216,11 +325,22 @@ def build_scout_tool_executor(
 
     def execute(name: str, args: dict) -> str:
         try:
-            raw = (_memory(state_dir, project_id, args) if name == "project_memory_read"
-                   else _read(root, name, args, blocked))
+            if name == "project_memory_read":
+                raw = _memory(state_dir, project_id, args)
+            elif name == "chat_log_search":
+                raw = _chat_log(state_dir, project_id, args)
+            else:
+                raw = _read(root, name, args, blocked)
             if not raw:
                 return "NO_MATCH"
-            if raw in ("EMPTY_MEMORY", "ERROR: expected source file", "ERROR: unknown tool"):
+            if raw in (
+                "EMPTY_MEMORY",
+                "NO_ACTIVE_CHAT",
+                "CHAT_PROJECT_MISMATCH",
+                "ERROR: expected source file",
+                "ERROR: unknown tool",
+                "ERROR: too many keywords (max 8); narrow query",
+            ):
                 return raw
             text = redactor.redact_text(raw, state_dir=state_dir)
             key = f"E{len(evidence_log) + 1:02d}"

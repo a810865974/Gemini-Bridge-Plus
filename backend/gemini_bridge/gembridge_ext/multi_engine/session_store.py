@@ -1,6 +1,7 @@
 """Session index persistence and engine quota-cooldown tracking."""
 from __future__ import annotations
 
+import copy
 import logging
 from pathlib import Path
 import threading
@@ -75,7 +76,7 @@ class SessionStore:
         if not cid:
             return
         with self.lock:
-            self.sessions_index[cid] = entry
+            self.sessions_index[cid] = copy.deepcopy(entry)
             if len(self.sessions_index) > MAX_PERSISTED_SESSIONS:
                 ordered = sorted(
                     self.sessions_index.items(),
@@ -91,7 +92,7 @@ class SessionStore:
             return None
         with self.lock:
             item = self.sessions_index.get(cid)
-            return dict(item) if isinstance(item, dict) else None
+            return copy.deepcopy(item) if isinstance(item, dict) else None
 
     def apply_session_quota_delta(self, conv_id: str, delta_5h: float, turn_count: int) -> bool:
         """Atomically fold a post-run 5h quota delta into an existing session entry."""

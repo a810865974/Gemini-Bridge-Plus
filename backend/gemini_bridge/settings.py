@@ -1,4 +1,5 @@
 """Owner configuration and service state live outside the source tree."""
+import copy
 import json
 import os
 import sys
@@ -26,7 +27,7 @@ def read_json(path, default):
         with path.open(encoding="utf-8") as source:
             return json.load(source)
     except FileNotFoundError:
-        return default
+        return copy.deepcopy(default)
 
 
 def write_json(path, data):

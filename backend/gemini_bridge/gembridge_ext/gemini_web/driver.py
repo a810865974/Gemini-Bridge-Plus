@@ -583,7 +583,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
                                 await asyncio.sleep(_POST_LOAD_SETTLE_S)
                             installed = await install_net_tap(cdp)
                             _check(installed)
-                            if not installed.get("installed"):
+                            if is_net_tap_enabled() and not installed.get("disabled") and not installed.get("installed"):
                                 raise CdpError(installed.get("error") or "Network tap unavailable")
                             return bool(did_load)
                     else:
@@ -633,22 +633,28 @@ class _ModeMenu:
 
     async def models(self):
         trigger = await self.cdp.eval(_OPEN_MENU)
-        if not trigger:
+        if not isinstance(trigger, dict):
             raise CdpError("找不到 Gemini 模式选择器")
         self.depth = max(self.depth, 1)
-        self.current = trigger["text"] or trigger["aria"]
+        self.current = trigger.get("text") or trigger.get("aria") or ""
         await _human_sleep(0.28, 0.45)
         menu = await self.cdp.eval(_READ_MODELS)
-        if not menu["models"]:
+        if not isinstance(menu, dict):
             raise CdpError("未读取到 Gemini 模型选项")
-        return menu
+        models = menu.get("models")
+        if not isinstance(models, list) or not models or not all(isinstance(m, dict) for m in models):
+            raise CdpError("未读取到 Gemini 模型选项")
+        return {**menu, "hasThinkingSubmenu": bool(menu.get("hasThinkingSubmenu"))}
 
     async def levels(self):
         if not await self.cdp.eval(_OPEN_THINKING):
             return []
         self.depth = 2
         await _human_sleep(0.28, 0.45)
-        return await self.cdp.eval(_READ_LEVELS)
+        levels = await self.cdp.eval(_READ_LEVELS)
+        if not isinstance(levels, list) or not all(isinstance(x, dict) for x in levels):
+            raise CdpError("未读取到 Gemini 思考等级选项")
+        return levels
 
     async def pick(self, item):
         if not await self.cdp.eval(_pick_script(item)):
@@ -1260,7 +1266,7 @@ async def _try_edit_prompt_retry(
 async def _dispatch_submission(cdp, task_id, connector_name, pool, result) -> None:
     turn = await begin_net_tap_turn(cdp, task_id)
     _check(turn)
-    if not turn.get("ok"):
+    if is_net_tap_enabled() and not turn.get("disabled") and not turn.get("ok"):
         raise CdpError("Cannot start network tap turn")
     for _ in range(40):
         point = await cdp.eval(dom.SEND_POINT)

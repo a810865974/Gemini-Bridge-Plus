@@ -6678,6 +6678,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     btn.className = "gb-path-reveal-btn";
     btn.setAttribute("data-gb-path-reveal", "1");
     btn.setAttribute("data-gb-path", targetPath);
+    btn.setAttribute("data-gb-op-ver", "0");
     btn.setAttribute("data-state", "idle");
     btn.setAttribute("title", tr("overlay.revealPathTitle", { path: targetPath }));
     btn.setAttribute("aria-label", tr("overlay.revealPathTitle", { path: targetPath }));
@@ -6694,22 +6695,32 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (btn.getAttribute("data-state") === "busy") return;
       if (!canRevealPath()) return;
       clearTimeout(resetTimer);
+      const opVer = String((Number(btn.getAttribute("data-gb-op-ver")) || 0) + 1);
+      btn.setAttribute("data-gb-op-ver", opVer);
       btn.setAttribute("data-state", "busy");
       const currentPath = btn.getAttribute("data-gb-path") || targetPath;
+      const isStale = () =>
+        !btn.isConnected ||
+        btn.getAttribute("data-gb-op-ver") !== opVer ||
+        btn.getAttribute("data-gb-path") !== currentPath;
       try {
         await transport.revealPath(currentPath, state.selectedProjectId || null);
+        if (isStale()) return;
         setRevealButtonVisual(btn, "ok");
         btn.setAttribute("title", tr("overlay.revealPathDone", { path: currentPath }));
         resetTimer = setTimeout(() => {
+          if (isStale()) return;
           setRevealButtonVisual(btn, "idle");
           btn.setAttribute("title", tr("overlay.revealPathTitle", { path: currentPath }));
         }, 1500);
       } catch (err) {
+        if (isStale()) return;
         const msg = err?.message || tr("overlay.revealPathFailed");
         setRevealButtonVisual(btn, "error");
         btn.setAttribute("title", msg);
         showPathRevealToast(btn, msg, "error");
         resetTimer = setTimeout(() => {
+          if (isStale()) return;
           setRevealButtonVisual(btn, "idle");
           btn.setAttribute("title", tr("overlay.revealPathTitle", { path: currentPath }));
         }, 2800);
@@ -6818,7 +6829,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function applyResolvedFileCards(blockHost, preEl, resolvedItems, chatPath, rawText) {
     if (!blockHost?.parentElement) return;
-    const prevSibling = blockHost.previousSibling;
+    const prevSibling = blockHost.previousElementSibling;
     const hasCards =
       prevSibling &&
       prevSibling.nodeType === 1 &&
@@ -6953,7 +6964,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     for (const codeEl of codes) {
       if (!codeEl || !codeEl.parentElement) continue;
       if (topHost.contains(codeEl) || bottomHost.contains(codeEl)) continue;
-      const existingNext = codeEl.nextSibling;
+      const existingNext = codeEl.nextElementSibling;
       const hasBtn =
         existingNext &&
         existingNext.nodeType === 1 &&
@@ -7005,7 +7016,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
       if (hasBtn) {
         if (existingNext.getAttribute("data-gb-path") !== resolvedPath) {
+          const nextVer = String((Number(existingNext.getAttribute("data-gb-op-ver")) || 0) + 1);
+          existingNext.setAttribute("data-gb-op-ver", nextVer);
           existingNext.setAttribute("data-gb-path", resolvedPath);
+          setRevealButtonVisual(existingNext, "idle");
           existingNext.setAttribute("title", tr("overlay.revealPathTitle", { path: resolvedPath }));
           existingNext.setAttribute("aria-label", tr("overlay.revealPathTitle", { path: resolvedPath }));
         }

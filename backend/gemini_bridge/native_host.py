@@ -213,7 +213,7 @@ def dispatch(request, directory=None):
         return {"v": 1, "ok": True, "data": data}
     except (Problem, WorkspaceError, RevealError) as exc:
         return error(exc.code, str(exc))
-    except (TypeError, ValueError, KeyError, RecursionError):
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, RecursionError):
         return error("invalid_request", t("native.invalid_data", directory=directory))
     except (OSError, sqlite3.Error):
         return error("unavailable", t("native.control_unavailable", directory=directory))

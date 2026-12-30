@@ -8,7 +8,15 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch } = {}) {
   let _lastQuotaData = null;
   let _globalLoading = false;
   const _lastEngineRefreshAt = new Map();
+  const _engineRetryAfterAt = new Map();
   const _engineLoadingCounts = new Map();
+  const ENGINE_FAIL_BACKOFF_MS = 60000;
+  const ENGINE_STATUS_KEYS = {
+    codex: { okKey: "codexOk", errKey: "codexError" },
+    agy: { okKey: "agyOk", errKey: "agyError" },
+    gemini_web: { okKey: "webOk", errKey: "webError" },
+    gemini_web_2: { okKey: "web2Ok", errKey: "web2Error" },
+  };
 
   function mergeQuotaSnapshot(prev, incoming) {
     if (!incoming || typeof incoming !== "object") return prev;
@@ -282,19 +290,43 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch } = {}) {
           if (force) {
             const tsNow = Date.now();
             if (targetEngine) {
-              _lastEngineRefreshAt.set(targetEngine, tsNow);
+              const meta = ENGINE_STATUS_KEYS[targetEngine];
+              if (meta && res.data[meta.okKey] === false) {
+                _engineRetryAfterAt.set(targetEngine, tsNow + ENGINE_FAIL_BACKOFF_MS);
+                console.warn("[hud_quota] engine refresh failed:", targetEngine, res.data[meta.errKey] || "查询失败");
+              } else {
+                _lastEngineRefreshAt.set(targetEngine, tsNow);
+                _engineRetryAfterAt.delete(targetEngine);
+              }
             } else {
-              for (const k of ["codex", "agy", "gemini_web", "gemini_web_2"]) {
-                _lastEngineRefreshAt.set(k, tsNow);
+              for (const [k, meta] of Object.entries(ENGINE_STATUS_KEYS)) {
+                if (res.data[meta.okKey] === false) {
+                  _engineRetryAfterAt.set(k, tsNow + ENGINE_FAIL_BACKOFF_MS);
+                } else {
+                  _lastEngineRefreshAt.set(k, tsNow);
+                  _engineRetryAfterAt.delete(k);
+                }
               }
             }
           }
-        } else if (!targetEngine || !_lastQuotaData) {
-          renderDualQuota(null, res?.error?.message || "查询失败");
+        } else {
+          const errMsg = res?.error?.message || "查询失败";
+          if (targetEngine) {
+            _engineRetryAfterAt.set(targetEngine, Date.now() + ENGINE_FAIL_BACKOFF_MS);
+            console.warn("[hud_quota] engine refresh failed:", targetEngine, errMsg);
+          }
+          if (!targetEngine || !_lastQuotaData) {
+            renderDualQuota(null, errMsg);
+          }
         }
       } catch (err) {
+        const errMsg = String(err?.message || err || "查询失败");
+        if (targetEngine) {
+          _engineRetryAfterAt.set(targetEngine, Date.now() + ENGINE_FAIL_BACKOFF_MS);
+          console.warn("[hud_quota] engine refresh error:", targetEngine, errMsg);
+        }
         if (!targetEngine || !_lastQuotaData) {
-          renderDualQuota(null, String(err?.message || err || "查询失败"));
+          renderDualQuota(null, errMsg);
         }
       } finally {
         if (force) {
@@ -335,10 +367,10 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch } = {}) {
     const staleEngines = [];
     for (const c of candidates) {
       if (!c.enabled || (_engineLoadingCounts.get(c.key) || 0) > 0) continue;
+      if ((_engineRetryAfterAt.get(c.key) || 0) > now) continue;
       const fetchedMs = Number(_lastQuotaData[c.tsKey] || 0) * 1000;
       const lastRef = Math.max(_lastEngineRefreshAt.get(c.key) || 0, fetchedMs);
       if (lastRef <= 0 || now - lastRef >= maxAgeMs) {
-        _lastEngineRefreshAt.set(c.key, now);
         staleEngines.push(c.key);
       }
     }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from pathlib import Path
 import time
 from typing import Any, Callable
@@ -93,12 +94,12 @@ class JobRegistry:
                 "createdTs": j.get("createdTs") or 0.0,
                 "startedTs": j.get("createdTs") or 0.0,
                 "finishedTs": j.get("finishedTs") or 0.0,
-                "changedFiles": j.get("changedFiles") or [],
-                "liveChangedFiles": list(j.get("liveChangedFiles") or []),
-                **({"reviewPolicy": j["reviewPolicy"]} if "reviewPolicy" in j else {}),
+                "changedFiles": list(j.get("changedFiles") or []),
+                "liveChangedFiles": copy.deepcopy(j.get("liveChangedFiles") or []),
+                **({"reviewPolicy": copy.deepcopy(j["reviewPolicy"])} if "reviewPolicy" in j else {}),
                 "checkpointId": j.get("checkpointId") or "",
-                "tokenUsage": j.get("tokenUsage"),
-                "quotaAfter": j.get("quotaAfter"),
+                "tokenUsage": copy.deepcopy(j.get("tokenUsage")),
+                "quotaAfter": copy.deepcopy(j.get("quotaAfter")),
                 "promptPreview": str(j.get("promptPreview") or ""),
                 "summaryPreview": (
                     str(j.get("digest") or "")[:24000]
@@ -251,7 +252,10 @@ class JobRegistry:
             return None
         if project_id and str(j.get("projectId") or "") != project_id:
             return None
-        out = dict(j)
+        out = {
+            k: copy.deepcopy(v) if isinstance(v, (dict, list, set)) else v
+            for k, v in j.items()
+        }
         out.setdefault("takeUiSummary", j.get("takeUiSummary") or "")
         out.setdefault("takeUiSummaryModel", j.get("takeUiSummaryModel") or "")
         out.setdefault("takeUiSummaryStatus", j.get("takeUiSummaryStatus") or "")
