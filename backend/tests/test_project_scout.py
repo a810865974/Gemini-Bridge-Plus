@@ -381,3 +381,68 @@ class ProjectScoutTests(unittest.TestCase):
         self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "chat_mixed", "proj_a"))
         self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "chat_only_a", ""))
         self.assertFalse(project_scout_tools._chat_belongs_to_project(self.state, "", "proj_a"))
+
+    def test_flash_client_timeouts_and_429_429_400_no_stale_reuse(self):
+        import inspect
+        from gemini_bridge.gembridge_ext import project_scout
+
+        self.assertGreater(flash_tool_client.DEFAULT_IDLE_TIMEOUT_SEC, 0.0)
+        sig = inspect.signature(flash_tool_client.post_llm_completion)
+        self.assertEqual(sig.parameters["timeout"].default, 120.0)
+
+        # Even with idle_timeout_sec=0.0 and deadline=None, write and pool timeouts remain bounded.
+        captured_timeouts: list[dict] = []
+
+        def _cap_handle(request):
+            captured_timeouts.append(dict(request.extensions.get("timeout") or {}))
+            return _sse(dict(content="ok"))
+
+        with httpx.Client(transport=httpx.MockTransport(_cap_handle)) as client:
+            res = run_tool_loop(
+                self.state, "system", "question", SCOUT_TOOL_SCHEMAS,
+                self.execute, http_client=client, idle_timeout_sec=0.0, timeout_sec=0.0,
+            )
+        self.assertTrue(res["ok"])
+        self.assertIsNotNone(captured_timeouts[0]["write"])
+        self.assertIsNotNone(captured_timeouts[0]["pool"])
+        self.assertLessEqual(captured_timeouts[0]["write"], 30.0)
+        self.assertLessEqual(captured_timeouts[0]["pool"], 30.0)
+
+        # 429 -> 429 -> 400 downgrades stream_options and succeeds on the extra attempt.
+        with patch.object(flash_tool_client.time, "sleep"):
+            ok_res = self.loop(
+                httpx.Response(429, headers={"Retry-After": "0.5"}),
+                httpx.Response(429, headers={"Retry-After": "0.5"}),
+                httpx.Response(400),
+                _sse(dict(content="recovered")),
+            )
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["answer"], "recovered")
+        self.assertNotIn("stream_options", self.requests[-1])
+
+        # Round 1 tool call followed by round 2 429 -> 429 -> 400 -> 400 must error, never reuse round 1 response.
+        self.requests.clear()
+        with patch.object(flash_tool_client.time, "sleep"):
+            err_res = self.loop(
+                _tools(),
+                httpx.Response(429, headers={"Retry-After": "0.5"}),
+                httpx.Response(429, headers={"Retry-After": "0.5"}),
+                httpx.Response(400),
+                httpx.Response(400),
+            )
+        self.assertFalse(err_res["ok"])
+        self.assertEqual(err_res["error"], "HTTPStatusError")
+        self.assertEqual(err_res["rounds"], 1)
+
+        # _prune_locked removes unfinished scout jobs older than 3600s while keeping fresh ones.
+        now = time.monotonic()
+        with project_scout._SCOUT_LOCK:
+            project_scout._SCOUT_JOBS["stale_unfinished"] = {"start": now - 3700}
+            project_scout._SCOUT_JOBS["fresh_unfinished"] = {"start": now - 10}
+            try:
+                project_scout._prune_locked()
+                self.assertNotIn("stale_unfinished", project_scout._SCOUT_JOBS)
+                self.assertIn("fresh_unfinished", project_scout._SCOUT_JOBS)
+            finally:
+                project_scout._SCOUT_JOBS.pop("stale_unfinished", None)
+                project_scout._SCOUT_JOBS.pop("fresh_unfinished", None)

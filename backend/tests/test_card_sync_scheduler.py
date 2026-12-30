@@ -389,3 +389,34 @@ class CardSyncSchedulerTests(unittest.TestCase):
         self.collect.side_effect = lambda *_: self.write("ops_1", "A")
         self.assertEqual(scheduler.run_due_once(self.base, now=st2["next_attempt_at"]), 1)
         self.assertEqual(self.state("ops_1")["status"], "done")
+
+class CardSyncCollectTimeoutTests(unittest.TestCase):
+    def test_collect_outer_timeout_routes_to_retry(self):
+        import asyncio
+
+        self.assertEqual(scheduler._COLLECT_TIMEOUT_SEC, 80.0)
+        self.assertEqual(scheduler._COLLECT_LOAD_OLDER_TIMEOUT_SEC, 255.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
+            with closing(sqlite3.connect(base / "control.sqlite3")) as conn:
+                conn.executescript("""
+                    CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT);
+                    CREATE TABLE active_tool_calls(turn_id TEXT);
+                    INSERT INTO activity VALUES (1,'c','A','a');
+                """)
+
+            async def _hang(*_a, **_kw):
+                await asyncio.sleep(5.0)
+
+            with patch.object(scheduler, "_wake"), \
+                 patch.object(gemini_client_state, "get_chat_snapshot", return_value=None), \
+                 patch.object(host_chat_sync, "_HOST_CHAT_SYNC_HOOK", None), \
+                 patch.object(host_chat_sync, "sync_host_chat_once", side_effect=_hang), \
+                 patch.object(scheduler, "_COLLECT_TIMEOUT_SEC", 0.05):
+                scheduler.enqueue_card_sync(base, chat_id="c", card_id="ops_1")
+                now = transcripts.get_card_sync_state(base, "c", "ops_1")["next_attempt_at"]
+                self.assertEqual(scheduler.run_due_once(base, now=now), 1)
+            st = transcripts.get_card_sync_state(base, "c", "ops_1")
+            self.assertEqual(st["status"], "retrying")
+            self.assertEqual(st["reason"], "TimeoutError")

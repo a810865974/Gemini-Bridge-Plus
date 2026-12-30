@@ -799,5 +799,87 @@ class Round4BoundaryFixesTests(unittest.TestCase):
             bad_queue.request("shutdown", owner="c1")
 
 
+class CommandRuntimeCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_run_cancellation_preserves_cancelled_error_and_watch_sets_done(self):
+        jobs = command_runtime.CommandJobs()
+
+        class _EOFStream:
+            async def read(self, _n: int) -> bytes:
+                return b""
+
+        fake_proc = SimpleNamespace(
+            pid=99999,
+            returncode=0,
+            stdin=None,
+            stdout=_EOFStream(),
+            stderr=_EOFStream(),
+            wait=MagicMock(side_effect=lambda: asyncio.sleep(0)),
+            kill=lambda: None,
+        )
+        broken_win_job = SimpleNamespace(
+            terminate=lambda: None,
+            active_processes=lambda: False,
+            close=MagicMock(side_effect=RuntimeError("close boom")),
+        )
+        broken_log = SimpleNamespace(
+            cid="c1",
+            project="p1",
+            directory=None,
+            path=None,
+            write=lambda *_a, **_kw: None,
+            finish=MagicMock(side_effect=RuntimeError("finish boom")),
+        )
+        job = command_runtime.Job("j-watch", "c1", "p1", Path("."), fake_proc, windows_job=broken_win_job, log=broken_log)
+        jobs.jobs[job.id] = job
+        await jobs.watch(job)
+        self.assertTrue(job.done.is_set())
+        self.assertIsNotNone(job.finished)
+
+        # stop() suppresses wait_for TimeoutError and still returns a CommandResult.
+        hung_proc = SimpleNamespace(pid=99998, returncode=None, kill=lambda: None)
+        hung_job = command_runtime.Job("j-stop", "c1", "p1", Path("."), hung_proc, windows_job=broken_win_job)
+
+        async def _timeout_wait_for(coro, *_a, **_kw):
+            coro.close()
+            raise TimeoutError
+
+        with patch.object(command_runtime.asyncio, "wait_for", side_effect=_timeout_wait_for):
+            res = await jobs.stop(hung_job)
+        self.assertEqual(res.job_id, "j-stop")
+
+        # Cancellation in run() must preserve CancelledError even if stop() raises.
+        started = asyncio.Event()
+        never_done = asyncio.Event()
+
+        async def _fake_watch(_job, *, stdin_bytes=None):
+            started.set()
+            await never_done.wait()
+
+        async def _boom_stop(_job, reason="cancelled"):
+            raise RuntimeError("stop cleanup failed")
+
+        async def _fake_exec(*_a, **_kw):
+            return SimpleNamespace(pid=99997, returncode=None, stdin=None, stdout=_EOFStream(), stderr=_EOFStream())
+
+        ctx_stack = [
+            patch.object(command_runtime.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            patch.object(jobs, "watch", side_effect=_fake_watch),
+            patch.object(jobs, "stop", side_effect=_boom_stop),
+        ]
+        if os.name == "nt":
+            ctx_stack.append(patch("gemini_bridge.windows_jobs.environment", return_value={}))
+            ctx_stack.append(patch("gemini_bridge.windows_jobs.direct_exec_job", return_value=(None, ["fake"])))
+        for p in ctx_stack:
+            self.enterContext(p)
+
+        task = asyncio.create_task(jobs.run("echo hi", Path("."), "c1", "p1", 10.0, False))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        never_done.set()
+        await asyncio.gather(*list(jobs._watch_tasks), return_exceptions=True)
+
+
 if __name__ == "__main__":
     unittest.main()

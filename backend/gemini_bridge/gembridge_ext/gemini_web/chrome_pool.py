@@ -6,7 +6,7 @@ import logging
 import os
 import random
 import subprocess
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
@@ -481,6 +481,7 @@ class ChromeTabPool:
                             except Exception:
                                 await self._sessions.close_tab(cand_key)
                                 self._released.pop(cand_key, None)
+                        created_new = False
                         if cdp is None:
                             bg = _effective_window_mode(cfg) != "foreground"
                             tab = await create_tab(APP_URL, cfg.port, background=bg)
@@ -488,13 +489,26 @@ class ChromeTabPool:
                             ws = str(tab.get("wsUrl") or tab.get("webSocketDebuggerUrl") or "")
                             if key:
                                 self._owned_tabs.add(key)
+                                created_new = True
                                 logger.info("chrome_tab_created tab_id=%s url=%s source=pool_acquire", key, APP_URL)
-                            cdp = await self._sessions.acquire(key, ws)
-                        self.check_cooldown()
-                        now = monotonic()
-                        lease = TabLease(key, ws, cdp, reused, now - self._released.pop(key, now), now)
-                        self._busy[key] = lease
-                        return lease
+                        try:
+                            if cdp is None:
+                                cdp = await self._sessions.acquire(key, ws)
+                            self.check_cooldown()
+                            now = monotonic()
+                            lease = TabLease(key, ws, cdp, reused, now - self._released.pop(key, now), now)
+                            self._busy[key] = lease
+                            return lease
+                        except BaseException:
+                            if created_new and key:
+                                with suppress(Exception):
+                                    await self._sessions.close_tab(key)
+                                closed = False
+                                with suppress(Exception):
+                                    closed = bool(await close_tab(key, cfg.port))
+                                if closed:
+                                    self._owned_tabs.discard(key)
+                            raise
                     else:
                         self._changed.clear()
                 await self._changed.wait()

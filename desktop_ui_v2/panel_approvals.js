@@ -10,6 +10,9 @@ export function createApprovalsPanel({
   formatLocalTime,
   refreshAll,
 }) {
+  let _cpReqSeq = 0;
+  let _diffReqSeq = 0;
+  let _restoreInFlight = false;
   function renderNotifyButton() {
     const btn = document.getElementById("btn-desktop-notify");
     if (!btn) return;
@@ -71,10 +74,12 @@ export function createApprovalsPanel({
   }
 
   async function refreshCheckpointsAndActivity() {
+    const seq = ++_cpReqSeq;
     const [cpRes, actRes] = await Promise.all([
       dispatch("checkpoints.list", { limit: 30 }),
       dispatch("activity.list", { cursor: null }),
     ]);
+    if (seq !== _cpReqSeq) return;
     if (cpRes.ok) state.checkpoints = cpRes.data.items || [];
     if (actRes.ok) state.activity = actRes.data.items || [];
     renderCheckpoints();
@@ -98,7 +103,7 @@ export function createApprovalsPanel({
         </div>
         <div class="row-actions">
           <button type="button" class="btn btn-secondary btn-xs" data-cp-diff="${esc(cp.id)}">${esc(t("cp.viewDiff"))}</button>
-          <button type="button" class="btn btn-danger-soft btn-xs" data-cp-restore="${esc(cp.id)}">${esc(t("cp.restore"))}</button>
+          <button type="button" class="btn btn-danger-soft btn-xs" data-cp-restore="${esc(cp.id)}"${_restoreInFlight ? " disabled" : ""}>${esc(t("cp.restore"))}</button>
         </div>
       </div>`
       )
@@ -148,6 +153,7 @@ export function createApprovalsPanel({
 
     document.getElementById("btn-refresh-cp").addEventListener("click", refreshCheckpointsAndActivity);
     document.getElementById("btn-close-diff").addEventListener("click", () => {
+      _diffReqSeq += 1;
       document.getElementById("cp-diff-card").classList.add("hidden");
     });
   }
@@ -180,7 +186,9 @@ export function createApprovalsPanel({
   async function handleCheckpointClick(e, next) {
     const cpDiff = e.target.closest("[data-cp-diff]");
     if (cpDiff) {
+      const seq = ++_diffReqSeq;
       const res = await dispatch("checkpoints.diff", { id: cpDiff.dataset.cpDiff });
+      if (seq !== _diffReqSeq) return;
       if (!res.ok) return toast(res.error?.message || t("checkpoints.diffFailed"), true);
       document.getElementById("cp-diff-title").textContent = t("checkpoints.diffTitle", { id: res.data.id });
       document.getElementById("cp-diff-body").textContent = res.data.diff || t("checkpoints.noDiff");
@@ -190,14 +198,22 @@ export function createApprovalsPanel({
 
     const cpRes = e.target.closest("[data-cp-restore]");
     if (cpRes) {
-      const res = await dispatch("checkpoints.restore", { id: cpRes.dataset.cpRestore });
-      if (!res.ok) return toast(res.error?.message || t("checkpoints.restoreFailed"), true);
-      if (res.data && res.data.conflict) {
-        return toast(res.data.message || t("checkpoints.restoreConflict"), true);
+      if (_restoreInFlight || cpRes.disabled) return;
+      _restoreInFlight = true;
+      document.querySelectorAll("#cp-list [data-cp-restore]").forEach((btn) => { btn.disabled = true; });
+      try {
+        const res = await dispatch("checkpoints.restore", { id: cpRes.dataset.cpRestore });
+        if (!res.ok) return toast(res.error?.message || t("checkpoints.restoreFailed"), true);
+        if (res.data && res.data.conflict) {
+          return toast(res.data.message || t("checkpoints.restoreConflict"), true);
+        }
+        const cnt = (res.data.restored || []).length;
+        toast(t(res.data.undo_checkpoint_id ? "checkpoints.restoredWithUndo" : "checkpoints.restored", { n: cnt }));
+        return await refreshCheckpointsAndActivity();
+      } finally {
+        _restoreInFlight = false;
+        document.querySelectorAll("#cp-list [data-cp-restore]").forEach((btn) => { btn.disabled = false; });
       }
-      const cnt = (res.data.restored || []).length;
-      toast(t(res.data.undo_checkpoint_id ? "checkpoints.restoredWithUndo" : "checkpoints.restored", { n: cnt }));
-      return refreshCheckpointsAndActivity();
     }
     return next ? next(e) : undefined;
   }

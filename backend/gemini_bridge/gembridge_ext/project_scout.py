@@ -51,11 +51,16 @@ _VERIFY_SYSTEM = """你是只读反证核验员。对待核验主张保持怀疑
 
 
 def _prune_locked() -> None:
-    cutoff = time.monotonic() - 1800
+    now = time.monotonic()
+    cutoff = now - 1800
+    stale_cutoff = now - 3600
     finished = sorted((job["finished"], key) for key, job in _SCOUT_JOBS.items() if "finished" in job)
     for i, (stamp, key) in enumerate(finished):
         if stamp < cutoff or i < len(finished) - 32:
             del _SCOUT_JOBS[key]
+    stale = [key for key, job in _SCOUT_JOBS.items() if "finished" not in job and job.get("start", now) < stale_cutoff]
+    for key in stale:
+        del _SCOUT_JOBS[key]
 
 
 def _wait(job: dict, scout_id: str, seconds: int) -> dict:

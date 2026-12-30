@@ -142,6 +142,10 @@ def _wait_reason(row, base: Path | None = None, now: float | None = None):
     return ""
 
 
+_COLLECT_TIMEOUT_SEC = 80.0
+_COLLECT_LOAD_OLDER_TIMEOUT_SEC = 255.0
+
+
 def _collect(base, batch):
     from . import host_chat_sync
 
@@ -152,11 +156,19 @@ def _collect(base, batch):
     cid = first["chat_id"]
     snap = gemini_client_state.get_chat_snapshot(cid) or {}
     load_older = any(job.get("load_older") for job in batch)
-    return asyncio.run(host_chat_sync.sync_host_chat_once(
-        base, chat_id=cid, chat_title=first["chat_title"] or snap.get("chatTitle", ""),
-        targeted=any(job["manual"] or job.get("targeted") for job in batch),
-        load_older=load_older, jobs=batch,
-    ))
+    timeout_sec = _COLLECT_LOAD_OLDER_TIMEOUT_SEC if load_older else _COLLECT_TIMEOUT_SEC
+
+    async def _run_sync():
+        return await asyncio.wait_for(
+            host_chat_sync.sync_host_chat_once(
+                base, chat_id=cid, chat_title=first["chat_title"] or snap.get("chatTitle", ""),
+                targeted=any(job["manual"] or job.get("targeted") for job in batch),
+                load_older=load_older, jobs=batch,
+            ),
+            timeout=timeout_sec,
+        )
+
+    return asyncio.run(_run_sync())
 
 
 def run_due_once(state_dir: Path, *, now=None) -> int:

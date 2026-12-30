@@ -628,3 +628,66 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
             self.a.write_bytes(b"old z\n")
             self.assertEqual((await self.approve(receipt["id"]))["status"], "stale")
         self.assertEqual(self.a.read_bytes(), b"old z\n")
+
+    def test_shared_file_write_lock_and_rollback_without_deadlock(self):
+        from gemini_bridge import files as bridge_files
+
+        self.assertIs(project_edit._writers, bridge_files.file_write_lock)
+        lock_states: list[bool] = []
+        orig_atomic = bridge_files.write_bytes_atomic
+
+        def _spy_atomic(target, data, overwrite=False):
+            lock_states.append(bridge_files.file_write_lock.locked())
+            return orig_atomic(target, data, overwrite=overwrite)
+
+        with patch.object(bridge_files, "write_bytes_atomic", side_effect=_spy_atomic):
+            written = bridge_files._write_file_checked(self.a, "a.txt", b"locked\n", True, self.projects)
+        self.assertEqual(written, len(b"locked\n"))
+        self.assertEqual(lock_states, [True])
+        self.assertFalse(bridge_files.file_write_lock.locked())
+
+        # Rollback _restore_patch calls write_bytes_atomic while _writers is already held and must not deadlock.
+        written_stat = self.a.stat()
+        plan = project_edit.PlannedPatch(
+            self.a, "old a\n", "locked\n", sha("old a\n"), sha("locked\n"), 0o600, [], None,
+        )
+        with project_edit._writers:
+            project_edit._restore_patch(plan, written_stat)
+        self.assertEqual(self.a.read_bytes(), b"old a\n")
+
+    def test_upload_commit_cancel_waits_for_thread_and_skips_write(self):
+        import asyncio
+        from gemini_bridge import files as bridge_files
+
+        target = self.a.parent / "uploaded_cancel.txt"
+        handler = bridge_files.make_upload_handler(
+            lambda ticket: {"path": str(target), "overwrite": True} if ticket == "t1" else None,
+        )
+
+        class _FakeRequest:
+            method = "PUT"
+            path_params = {"ticket": "t1"}
+            headers = {"content-type": "application/octet-stream"}
+
+            async def stream(self):
+                yield b"payload-should-not-commit"
+
+        async def _scenario():
+            bridge_files.file_write_lock.acquire()
+            try:
+                req_task = asyncio.create_task(handler(_FakeRequest()))
+                await asyncio.sleep(0.08)
+                req_task.cancel()
+                await asyncio.sleep(0.02)
+                req_task.cancel()
+                await asyncio.sleep(0.02)
+                self.assertFalse(req_task.done())
+                self.assertTrue(list(self.a.parent.glob(".gemini-upload-*")))
+            finally:
+                bridge_files.file_write_lock.release()
+            with self.assertRaises(asyncio.CancelledError):
+                await req_task
+
+        asyncio.run(_scenario())
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.a.parent.glob(".gemini-upload-*")), [])

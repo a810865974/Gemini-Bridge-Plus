@@ -8,7 +8,6 @@ import os
 import re
 import stat
 import tempfile
-import threading
 import warnings
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -19,14 +18,14 @@ from mcp.types import ToolAnnotations
 from pydantic import AfterValidator, BaseModel, Field
 
 from .platform_files import open_read, set_file_mode, pin_parents
-from .files import before_publish, commit_temp_file, prepare_write_target, write_bytes_atomic
+from .files import before_publish, commit_temp_file, file_write_lock, prepare_write_target, write_bytes_atomic
 
 
 MAX_FILE = 8 * 1024 * 1024
 RESPONSE_LIMIT = 48_000
 WRITE_FILE_LIMIT = 96 * 1024
 WRITE_BATCH_LIMIT = 256 * 1024
-_writers = threading.Lock()
+_writers = file_write_lock
 
 
 def read_text(path):

@@ -198,6 +198,7 @@
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
     projects: [],
     selectedProjectId: "",
+    manualProjectId: "",
     dockEnabled: true,
     followMinimize: true,
     lastApprovals: [],
@@ -379,12 +380,16 @@
     const sel = document.getElementById("hud-proj");
     if (!list.length) {
       state.selectedProjectId = "";
+      state.manualProjectId = "";
       const emptySig = `empty:${state.lang}`;
       if (_lastProjectsSig !== emptySig) {
         _lastProjectsSig = emptySig;
         if (sel) sel.innerHTML = `<option value="">${esc(t("hud.noProjOpt"))}</option>`;
       }
       return prevSelected !== "";
+    }
+    if (state.manualProjectId && !list.some((p) => p.id === state.manualProjectId)) {
+      state.manualProjectId = "";
     }
     if (!state.selectedProjectId || !list.some((p) => p.id === state.selectedProjectId)) {
       const def = list.find((p) => p.isDefault) || list[0];
@@ -481,6 +486,7 @@
 
     document.getElementById("hud-proj").addEventListener("change", (e) => {
       state.selectedProjectId = e.target.value;
+      state.manualProjectId = e.target.value;
       renderOpsGroups();
     });
 
@@ -926,6 +932,7 @@
     }
     if (!key || key === state.lastLatestActivityKey) return false;
     state.lastLatestActivityKey = key;
+    if (state.manualProjectId) return false;
     if (!targetProj || targetProj === state.selectedProjectId) return false;
     if (!state.projects.some((p) => p.id === targetProj)) return false;
     state.selectedProjectId = targetProj;

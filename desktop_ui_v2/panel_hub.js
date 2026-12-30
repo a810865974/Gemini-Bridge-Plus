@@ -8,6 +8,8 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
   let _builtinRequest;
   let _builtin = {};
   let _presets;
+  let _presetsReqSeq = 0;
+  let _discoverReqSeq = 0;
   const _toolPages = new Map();
   let _hubLoadMessage = "plugins.hubLoading";
 
@@ -149,6 +151,8 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
 
   function cancelHubRefresh() {
     _hubRefresh?.abort();
+    _presetsReqSeq += 1;
+    _discoverReqSeq += 1;
     for (const id of ["hub-presets-modal", "hub-discover-modal"]) {
       const modal = document.getElementById(id);
       modal?.classList.remove("is-open");
@@ -593,18 +597,23 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const presetsModal = document.getElementById("hub-presets-modal");
     const openPresetsModal = async () => {
       if (!presetsModal) return;
+      const seq = ++_presetsReqSeq;
       renderHubPresets();
       presetsModal.classList.add("is-open");
       presetsModal.setAttribute("aria-hidden", "false");
       const list = document.getElementById("hub-presets-list");
       if (!_presets) list.innerHTML = `<div class="empty-state" role="status">${esc(t("plugins.hubLoading"))}</div>`;
       const res = await dispatch("hub.presets").catch(() => ({ ok: false }));
-      if (res.ok) _presets = res.data.presets;
-      if (!presetsModal.classList.contains("is-open")) return;
-      if (res.ok) renderHubPresets();
-      else if (!_presets) list.textContent = t("plugins.hubLoadFailed");
+      if (seq !== _presetsReqSeq || !presetsModal?.classList.contains("is-open")) return;
+      if (res.ok) {
+        _presets = res.data.presets;
+        renderHubPresets();
+      } else if (!_presets) {
+        list.textContent = t("plugins.hubLoadFailed");
+      }
     };
     const closePresetsModal = () => {
+      _presetsReqSeq += 1;
       if (!presetsModal) return;
       presetsModal.classList.remove("is-open");
       presetsModal.setAttribute("aria-hidden", "true");
@@ -621,6 +630,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       discoverModal.setAttribute("aria-hidden", "false");
     };
     const closeDiscoverModal = () => {
+      _discoverReqSeq += 1;
       if (!discoverModal) return;
       discoverModal.classList.remove("is-open");
       discoverModal.setAttribute("aria-hidden", "true");
@@ -637,12 +647,14 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     });
 
     document.getElementById("btn-hub-discover").addEventListener("click", async () => {
+      const seq = ++_discoverReqSeq;
       const list = document.getElementById("hub-discover-list");
       if (list) {
         list.innerHTML = `<div class="empty-state">${esc(t("plugins.scanning"))}</div>`;
       }
       openDiscoverModal();
       const res = await dispatch("hub.discover");
+      if (seq !== _discoverReqSeq || !discoverModal?.classList.contains("is-open")) return;
       if (!res.ok) {
         const msg = res.error?.message || t("plugins.scanFailed");
         if (list) list.innerHTML = `<div class="empty-state">${esc(msg)}</div>`;

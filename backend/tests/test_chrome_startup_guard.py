@@ -235,6 +235,42 @@ class TestChromeStartupGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(windows, [])
         mock_pids.assert_called_once_with(cfg)
 
+    async def test_acquire_tab_cleans_up_new_tab_on_failure(self) -> None:
+        cfg = ChromePoolConfig(port=9244, profile_dir=Path("pool_err"))
+        pool = chrome_pool.ChromeTabPool(cfg)
+
+        # Case 1: session acquire raises after create_tab -> closes tab & discards _owned_tabs.
+        with patch.object(chrome_pool, "ensure_chrome_running", new=AsyncMock(return_value=False)), \
+             patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(return_value=[])), \
+             patch.object(chrome_pool, "create_tab", new=AsyncMock(return_value={"id": "new-1", "wsUrl": "ws://mock/1"})), \
+             patch.object(pool._sessions, "acquire", new=AsyncMock(side_effect=RuntimeError("cdp boom"))), \
+             patch.object(pool._sessions, "close_tab", new=AsyncMock()) as sess_close, \
+             patch.object(chrome_pool, "close_tab", new=AsyncMock(return_value=True)) as tab_close:
+            with self.assertRaisesRegex(RuntimeError, "cdp boom"):
+                await pool.acquire_tab()
+        sess_close.assert_awaited_once_with("new-1")
+        tab_close.assert_awaited_once_with("new-1", 9244)
+        self.assertNotIn("new-1", pool._owned_tabs)
+        self.assertNotIn("new-1", pool._busy)
+
+        # Case 2: check_cooldown raises after create_tab and close_tab fails -> keeps tab in _owned_tabs for later reap.
+        async def _acquire_then_cooldown(*_args, **_kwargs):
+            pool.trigger_cooldown("rate_limited", 30.0)
+            return object()
+
+        with patch.object(chrome_pool, "ensure_chrome_running", new=AsyncMock(return_value=False)), \
+             patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(return_value=[])), \
+             patch.object(chrome_pool, "create_tab", new=AsyncMock(return_value={"id": "new-2", "wsUrl": "ws://mock/2"})), \
+             patch.object(pool._sessions, "acquire", new=AsyncMock(side_effect=_acquire_then_cooldown)), \
+             patch.object(pool._sessions, "close_tab", new=AsyncMock()) as sess_close2, \
+             patch.object(chrome_pool, "close_tab", new=AsyncMock(return_value=False)) as tab_close2:
+            with self.assertRaises(chrome_pool.RateLimitedError):
+                await pool.acquire_tab()
+        sess_close2.assert_awaited_once_with("new-2")
+        tab_close2.assert_awaited_once_with("new-2", 9244)
+        self.assertIn("new-2", pool._owned_tabs)
+        self.assertNotIn("new-2", pool._busy)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import shlex
 import sqlite3
 import stat
 import tempfile
+import threading
 import sys
 from pathlib import Path
 from typing import Annotated, Literal
@@ -27,6 +28,7 @@ from .platform_files import check_reparse, open_read, pin_parents, set_file_mode
 
 path_bindings = contextvars.ContextVar("bridge_path_bindings", default=None)
 before_publish = contextvars.ContextVar("bridge_before_publish", default=None)
+file_write_lock = threading.Lock()
 
 READ_SIZE = 64 * 1024
 MAX_READ_BYTES = 1024 * 1024
@@ -286,37 +288,38 @@ def _upload_url_payload(url: str, path: Path, overwrite: bool, ttl_seconds: int)
 
 
 def _write_file_checked(p: Path, raw_path: str, data: bytes, overwrite: bool, projects) -> int:
-    prepare_write_target(p, overwrite)
-    cid = None
-    if projects is not None and (state_dir := getattr(projects, "state_dir", None)) is not None:
-        from .gembridge_ext.checkpoints import record_before_edit
+    with file_write_lock:
+        prepare_write_target(p, overwrite)
+        cid = None
+        if projects is not None and (state_dir := getattr(projects, "state_dir", None)) is not None:
+            from .gembridge_ext.checkpoints import record_before_edit
 
-        proj_id = ""
-        try:
-            p_resolved = p.resolve()
-            best_len = -1
-            for pid, spec in (projects.config.get("projects") or {}).items():
-                root_str = spec.get("root") if isinstance(spec, dict) else ""
-                if not root_str:
-                    continue
-                root_p = Path(root_str).resolve()
-                if p_resolved.is_relative_to(root_p) and len(root_p.parts) > best_len:
-                    proj_id = pid
-                    best_len = len(root_p.parts)
-            if not proj_id and not Path(raw_path).expanduser().is_absolute():
-                proj_id = projects.select()[0]
-        except Exception:
             proj_id = ""
-        cid = record_before_edit([p], action="write_file", project=proj_id, directory=state_dir)
-    from .gembridge_ext.live_file_index import host_finish
+            try:
+                p_resolved = p.resolve()
+                best_len = -1
+                for pid, spec in (projects.config.get("projects") or {}).items():
+                    root_str = spec.get("root") if isinstance(spec, dict) else ""
+                    if not root_str:
+                        continue
+                    root_p = Path(root_str).resolve()
+                    if p_resolved.is_relative_to(root_p) and len(root_p.parts) > best_len:
+                        proj_id = pid
+                        best_len = len(root_p.parts)
+                if not proj_id and not Path(raw_path).expanduser().is_absolute():
+                    proj_id = projects.select()[0]
+            except Exception:
+                proj_id = ""
+            cid = record_before_edit([p], action="write_file", project=proj_id, directory=state_dir)
+        from .gembridge_ext.live_file_index import host_finish
 
-    try:
-        written = write_bytes_atomic(p, data, overwrite=overwrite)
-    except Exception:
-        host_finish(cid, state="failed")
-        raise
-    host_finish(cid)
-    return written
+        try:
+            written = write_bytes_atomic(p, data, overwrite=overwrite)
+        except Exception:
+            host_finish(cid, state="failed")
+            raise
+        host_finish(cid)
+        return written
 
 
 def _register_transfer_tools(
@@ -565,11 +568,33 @@ def make_upload_handler(consume_upload_ticket, max_upload_bytes: int = MAX_UPLOA
                         output.write(chunk)
                 set_file_mode(output.fileno(), mode)
 
-            if authorize:
-                authorize(info)
-            target = ticket_path(info["path"], get_path)
-            exists, _ = prepare_write_target(target, overwrite)
-            commit_temp_file(temp_name, target, exists, overwrite)
+            commit_cancelled = threading.Event()
+            commit_task: asyncio.Task[Path | None] | None = None
+
+            def _commit_upload() -> Path | None:
+                with file_write_lock:
+                    if commit_cancelled.is_set():
+                        return None
+                    if authorize:
+                        authorize(info)
+                    resolved_target = ticket_path(info["path"], get_path)
+                    exists, _ = prepare_write_target(resolved_target, overwrite)
+                    commit_temp_file(temp_name, resolved_target, exists, overwrite)
+                    return resolved_target
+
+            commit_task = asyncio.create_task(asyncio.to_thread(_commit_upload))
+            try:
+                target = await asyncio.shield(commit_task)
+            except asyncio.CancelledError:
+                commit_cancelled.set()
+                while not commit_task.done():
+                    try:
+                        await asyncio.shield(commit_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                raise
         except _PayloadTooLarge:
             return PlainTextResponse("Upload exceeds maximum allowed size.", status_code=413, headers=no_store)
         except FileExistsError as exc:

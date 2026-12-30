@@ -16,7 +16,7 @@ import httpx
 
 from . import ai_reviewer
 
-DEFAULT_IDLE_TIMEOUT_SEC = 0.0
+DEFAULT_IDLE_TIMEOUT_SEC = 180.0
 DEFAULT_MAX_CONTEXT_TOKENS = 900_000
 
 
@@ -39,7 +39,8 @@ def _stream(client: httpx.Client, cfg: dict, body: dict, deadline: float | None,
     else:
         eff_read = rem
         eff_conn = 10.0 if rem is None else min(10.0, rem)
-    timeout = httpx.Timeout(connect=eff_conn, read=eff_read, write=eff_read, pool=eff_read)
+    eff_bound = 30.0 if eff_read is None else min(30.0, eff_read)
+    timeout = httpx.Timeout(connect=eff_conn, read=eff_read, write=eff_bound, pool=eff_bound)
     with client.stream("POST", url, headers=headers, json=body, timeout=timeout) as response:
         response.raise_for_status()
         last_rx = time.monotonic()
@@ -79,6 +80,50 @@ def _stream(client: httpx.Client, cfg: dict, body: dict, deadline: float | None,
                     call["function"]["name"] += fn["name"]
                 call["function"]["arguments"] += fn.get("arguments") or ""
     return "".join(content).strip(), "".join(reasoning), [calls[i] for i in sorted(calls)], finish, prompt_tokens
+
+
+def _stream_with_retry(
+    client: httpx.Client,
+    cfg: dict,
+    body: dict[str, Any],
+    deadline: float | None,
+    idle_timeout_sec: float,
+    include_usage: bool,
+) -> tuple[tuple[str, str, list, str, int], bool]:
+    rate_retries = 0
+    downgraded = False
+    response: tuple[str, str, list, str, int] | None = None
+    while True:
+        try:
+            response = _stream(client, cfg, body, deadline, idle_timeout_sec)
+            break
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            if code == 400 and include_usage and not downgraded:
+                include_usage = False
+                downgraded = True
+                body.pop("stream_options", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError from exc
+                continue
+            if code == 429 and rate_retries < 2:
+                raw_ra = exc.response.headers.get("Retry-After", "")
+                try:
+                    delay = max(0.5, min(5.0, float(raw_ra)))
+                except ValueError:
+                    delay = float(rate_retries + 1)
+                if deadline is not None:
+                    rem_wait = deadline - time.monotonic()
+                    if rem_wait <= 0:
+                        raise TimeoutError from exc
+                    delay = min(delay, rem_wait)
+                rate_retries += 1
+                time.sleep(delay)
+                continue
+            raise
+    if response is None:
+        raise RuntimeError("stream_retry_exhausted")
+    return response, include_usage
 
 
 def _execute(call: dict, executor: Callable[[str, dict], str]) -> str:
@@ -153,32 +198,9 @@ def run_tool_loop(
                     ))
                 else:
                     body["tools"] = tools
-                for attempt in range(3):
-                    try:
-                        response = _stream(client, cfg, body, deadline, idle_timeout_sec)
-                        break
-                    except httpx.HTTPStatusError as exc:
-                        code = exc.response.status_code
-                        if code == 400 and include_usage:
-                            include_usage = False
-                            del body["stream_options"]
-                            if deadline is not None and time.monotonic() >= deadline:
-                                raise TimeoutError from exc
-                            continue
-                        if code == 429 and attempt < 2:
-                            raw_ra = exc.response.headers.get("Retry-After", "")
-                            try:
-                                delay = max(0.5, min(5.0, float(raw_ra)))
-                            except ValueError:
-                                delay = float(attempt + 1)
-                            if deadline is not None:
-                                rem_wait = deadline - time.monotonic()
-                                if rem_wait <= 0:
-                                    raise TimeoutError from exc
-                                delay = min(delay, rem_wait)
-                            time.sleep(delay)
-                            continue
-                        raise
+                response, include_usage = _stream_with_retry(
+                    client, cfg, body, deadline, idle_timeout_sec, include_usage,
+                )
                 answer, reasoning, calls, finish, round_prompt_tokens = response
                 if round_prompt_tokens > 0:
                     prompt_tokens = round_prompt_tokens
@@ -277,7 +299,7 @@ def post_llm_completion(
     extra_body: dict[str, Any] | None = None,
     fallback_reasoning: bool = False,
     max_tokens: int | None = 400,
-    timeout: float | None = None,
+    timeout: float | None = 120.0,
     error_cls: type[Exception] = RuntimeError,
     read_error: Callable[[urllib.error.HTTPError], str] | None = None,
     state_dir: Path | None = None,

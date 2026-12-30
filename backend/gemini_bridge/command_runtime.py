@@ -3,6 +3,7 @@ import asyncio
 from collections import OrderedDict
 import contextlib
 from dataclasses import dataclass, field
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,8 @@ from pydantic import BaseModel, Field
 from .command_cancellation import CommandCancellation
 from .command_policy import command_prefix
 from .permission_scope import Scope
+
+logger = logging.getLogger(__name__)
 
 ACTIONS = {"run_command", "run_checks", "command_status", "stop_command"}
 MAX_ACTIVE = 6
@@ -458,7 +461,7 @@ class CommandJobs:
                         try:
                             bind_job(lambda: self.stop(job, "interrupted"), lambda: job.state_label())
                         except Exception:
-                            await self.stop(job)
+                            await self._stop_after_failure(job)
                             raise
             finally:
                 self.starting -= 1
@@ -470,8 +473,14 @@ class CommandJobs:
         except asyncio.CancelledError:
             if job is not None:
                 with anyio.CancelScope(shield=True):
-                    await self.stop(job)
+                    await self._stop_after_failure(job)
             raise
+
+    async def _stop_after_failure(self, job):
+        try:
+            await self.stop(job)
+        except Exception:
+            logger.warning("command_runtime stop cleanup failed for job=%s", job.id, exc_info=True)
 
     async def watch(self, job, *, stdin_bytes: bytes | None = None):
         async def capture(stream, buffer):
@@ -541,18 +550,26 @@ class CommandJobs:
             job.stderr_total += len(err_bytes)
             job.log.write(str(exc), True)
         finally:
-            if not drains.done():
-                drains.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await drains
-            if job.windows_job is not None:
-                job.windows_job.close()
-            job.finished = time.monotonic()
-            await asyncio.to_thread(job.log.finish)
-            job.done.set()
-            finished = [key for key, value in self.jobs.items() if value.done.is_set()]
-            for key in finished[:-MAX_HISTORY]:
-                self.jobs.pop(key, None)
+            try:
+                if not drains.done():
+                    drains.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await drains
+                if job.windows_job is not None:
+                    try:
+                        job.windows_job.close()
+                    except Exception:
+                        logger.warning("command_runtime windows_job.close failed for job=%s", job.id, exc_info=True)
+                try:
+                    await asyncio.to_thread(job.log.finish)
+                except Exception:
+                    logger.warning("command_runtime log.finish failed for job=%s", job.id, exc_info=True)
+            finally:
+                job.finished = time.monotonic()
+                job.done.set()
+                finished = [key for key, value in self.jobs.items() if value.done.is_set()]
+                for key in finished[:-MAX_HISTORY]:
+                    self.jobs.pop(key, None)
 
     async def stop(self, job, reason="cancelled"):
         if not job.done.is_set():
@@ -567,14 +584,16 @@ class CommandJobs:
                             job.proc.kill()
                         except ProcessLookupError:
                             pass
-                await asyncio.wait_for(job.done.wait(), 5)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(job.done.wait(), 5)
                 return job.result()
             await signal_tree(job.proc.pid, signal.SIGTERM)
             try:
                 await asyncio.wait_for(job.done.wait(), 1)
             except TimeoutError:
                 await signal_tree(job.proc.pid, signal.SIGKILL)
-                await asyncio.wait_for(job.done.wait(), 3)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(job.done.wait(), 3)
         return job.result()
 
     async def shutdown(self):
