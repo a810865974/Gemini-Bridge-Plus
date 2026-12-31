@@ -52,7 +52,7 @@ export function createAiModelPanel({
         </select>
       </label>`;
     const editSvg = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 2.4a1.6 1.6 0 0 1 2.2 2.2L5.5 12.9l-3 .8.8-3 8.3-8.3Z"/></svg>';
-    const caretSvg = '<svg class="ai-profile-caret" viewBox="0 0 10 6" width="8" height="5" fill="currentColor" aria-hidden="true"><path d="M0 0h10L5 6z"/></svg>';
+    const caretSvg = '<svg class="ai-profile-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>';
     const profileMenuItems = profileList.map(p => {
       const isActive = p.id === cfg.activeProfileId;
       return `<div class="ai-profile-item${isActive ? " is-active" : ""}" role="option" aria-selected="${isActive ? "true" : "false"}">

@@ -3,11 +3,7 @@
 Combines:
 1. Hard conversation isolation via ``chatId`` (auto-captured from Gemini.exe UIA
    or browser ``sessionPath``) and ``projectId`` / ``connectionId``.
-2. Within-chat single-task segmentation:
-   - Primary grouping by ``turnId`` (separating steps with and without a
-     ``turnId`` inside the same ``chatId``);
-   - Fallback 10-minute (600s) chained idle gap (``OPS_IDLE_GAP_SECONDS``)
-     when ``turnId`` is absent.
+2. Within-chat execution identity via cardId, with native RID and idle-gap fallback for old rows.
 3. Checkpoint association so the standalone Task Detail window can render both
    chronological execution steps/logs and side-by-side file diffs + rollback.
 """
@@ -179,6 +175,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
         "chatTitle": chat_title,
         "chatTitleFull": chat_title_full,
         "turnId": turn_id,
+        "cardId": str(raw.get("cardId") or raw.get("card_id") or "").strip(),
         "turnPrompt": turn_prompt,
     }
     if raw.get("jobId"):
@@ -842,7 +839,7 @@ def _restore_root_context(steps, followups, source) -> bool:
         return False
     for root in steps:
         related = followups.get(id(root))
-        if not related or root.get("_ambiguousJob"):
+        if not related or root.get("_ambiguousJob") or root.get("cardId"):
             continue
         # A receipt can arrive 45 seconds after launch. Measure from the receipt,
         # not from a later poll, and never propagate across an unbounded chain.
@@ -1184,6 +1181,8 @@ def _match_and_attribute_engine_steps(
 def _can_join_turn_group(cur: dict[str, Any], item: dict[str, Any]) -> bool:
     if cur["chatId"] != item["chatId"]:
         return False
+    if cur.get("cardId") or item.get("cardId"):
+        return bool(cur.get("cardId") and cur["cardId"] == item.get("cardId"))
     if cur["chatId"] and bool(cur["turnId"]) != bool(item["turnId"]):
         return False
     if cur["turnId"] and item["turnId"]:
@@ -1218,10 +1217,14 @@ def _mark_generating_turn(groups: list[dict[str, Any]], active_chat: dict[str, A
         return
     live_tid = str(active_chat.get("turnId") or "").strip()
     live_cid = str(active_chat.get("chatId") or "").strip()
-    if not live_tid:
+    owner = active_chat.get("cardId")
+    if not live_tid and not owner:
         return
     for group in reversed(groups):
-        if group.get("turnId") != live_tid:
+        if owner and group.get("cardId"):
+            if owner != group["cardId"]:
+                continue
+        elif not live_tid or group.get("turnId") != live_tid:
             continue
         if group.get("chatId") == live_cid or (not strict and (not live_cid or not group.get("chatId"))):
             group["isActive"] = True
@@ -1237,10 +1240,15 @@ def _group_steps_into_turns(
     active_chat: ChatSnapshots,
     card_mappings: dict[tuple[str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Stage 3: Group by observed turn, with an idle gap for legacy steps."""
+    """Group by immutable owner. Only untagged history needs RID or idle-gap matching."""
     grouped_followups: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     groups: list[dict[str, Any]] = []
+    by_card: dict[tuple[str, str], dict[str, Any]] = {}
     by_turn: dict[tuple[str, str], dict[str, Any]] = {}
+    owners = dict(card_mappings or {})
+    for step in steps:
+        if step.get("cardId") and step["turnId"]:
+            owners[(step["chatId"], step["turnId"])] = step["cardId"]
     latest_chat_group: dict[tuple[str, str], dict[str, Any]] = {}
     last_choice: dict[tuple[str, str], str] = {}
     for item in steps:
@@ -1249,12 +1257,18 @@ def _group_steps_into_turns(
         cur = groups[-1] if groups else None
         chat_key = (item["connectionId"], item["chatId"])
         choice = permission_choice(item["turnPrompt"]) if item["chatId"] else ""
-        target = latest_chat_group.get(chat_key) if choice else None
+        owner = item.get("cardId") or owners.get((item["chatId"], item["turnId"]), "")
+        item["cardId"] = owner
+        if owner:
+            cur = by_card.get((item["chatId"], owner))
+        target = (cur if owner else latest_chat_group.get(chat_key)) if choice else None
         if not choice:
             last_choice.pop(chat_key, None)
         if target is not None:
             cur = target
-            item["turnId"] = cur["turnId"]
+            if not owner:
+                item["turnId"] = cur["turnId"]
+                item["cardId"] = owner = cur.get("cardId", "")
             item["turnPrompt"] = cur["turnPrompt"]
             if last_choice.get(chat_key) != choice.casefold():
                 marker = {
@@ -1269,12 +1283,12 @@ def _group_steps_into_turns(
                 last_choice[chat_key] = choice.casefold()
             elif item["action"] == "permission_confirm":
                 continue
-        elif choice:
+        elif choice and not owner:
             item["turnId"] = ""
             item["turnPrompt"] = ""
             if item["action"] == "permission_confirm":
                 item["summary"] = choice
-        elif item["turnId"]:
+        elif not owner and item["turnId"]:
             cur = by_turn.get((item["chatId"], item["turnId"]), None if item["chatId"] else cur)
 
         can_join = target is not None or (cur is not None and _can_join_turn_group(cur, item))
@@ -1287,9 +1301,9 @@ def _group_steps_into_turns(
                 cur["isActive"] = True
             _merge_step_context(cur, item)
         else:
-            mapped_id = (card_mappings or {}).get((item["chatId"], item["turnId"])) if item["chatId"] and item["turnId"] else None
             cur = {
-                "id": mapped_id or f"ops_{item['id'] or int(item['ts'] * 1000)}",
+                "cardId": owner,
+                "id": owner or f"ops_{item['id'] or int(item['ts'] * 1000)}",
                 "kind": "ops",
                 "projectId": item["projectId"],
                 "connectionId": item["connectionId"],
@@ -1305,7 +1319,9 @@ def _group_steps_into_turns(
                 "_newestTs": item["ts"],
             }
             groups.append(cur)
-        if cur["turnId"]:
+        if owner:
+            by_card[(item["chatId"], owner)] = cur
+        elif cur["turnId"]:
             by_turn[(cur["chatId"], cur["turnId"])] = cur
         if cur["chatId"]:
             latest_chat_group[(cur["connectionId"], cur["chatId"])] = cur
@@ -1441,8 +1457,9 @@ def _finalize_ops_groups(
     exact_index: dict[tuple[str, str], list[dict[str, Any]]] = {}
     group_bounds: list[tuple[dict[str, Any], float, float]] = []
     for g in reversed(groups):
-        if g.get("chatId") and g.get("turnId"):
-            exact_index.setdefault((g["chatId"], g["turnId"]), []).append(g)
+        if g.get("chatId"):
+            for rid in {s.get("turnId") for s in g["steps"] if s.get("chatId") == g["chatId"] and s.get("turnId")}:
+                exact_index.setdefault((g["chatId"], rid), []).append(g)
         has_long_write = any(s.get("action") == "agent_delegate" for s in g["steps"])
         start_bound = g["_oldestTs"] - (60.0 if has_long_write else 5.0)
         eng_start = g.get("_earliestEngineStartTs")

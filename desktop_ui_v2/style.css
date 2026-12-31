@@ -23,6 +23,10 @@
   --chat-bubble-border-width: 1px;
   --chat-bubble-border-color: var(--card-border, var(--border));
   --fold-panel-gap: 8px;
+  --gb-chevron-size: 12px;
+  --gb-chevron-size-sm: 11px;
+  --gb-chevron-color: var(--muted);
+  --gb-chevron-transition: transform 0.16s ease;
   --pill-font-family: var(--font-sans);
   --pill-height: 22px;
   --pill-padding: 0 9px;
@@ -394,8 +398,8 @@ button, input, select, textarea { font-family: inherit; }
 .ai-profile-trigger:disabled { opacity: 0.6; cursor: default; }
 .ai-profile-label,
 .ai-profile-item-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
-.ai-profile-caret { flex: none; color: var(--text-2); transition: transform 0.13s ease; }
-.ai-profile-dropdown.is-open .ai-profile-caret { transform: rotate(180deg); }
+.ai-profile-caret { flex: none; width: var(--gb-chevron-size-sm, 11px); height: var(--gb-chevron-size-sm, 11px); display: block; color: var(--text-2); transform: rotate(90deg); transition: var(--gb-chevron-transition, transform 0.16s ease); }
+.ai-profile-dropdown.is-open .ai-profile-caret { transform: rotate(270deg); }
 .ai-profile-menu {
   position: absolute; top: calc(100% + 4px); left: 0; min-width: 100%; max-width: 260px; max-height: 240px;
   overflow-y: auto; z-index: 60; border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
@@ -784,15 +788,16 @@ button, input, select, textarea { font-family: inherit; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: var(--gb-chevron-size, 12px);
+  height: var(--gb-chevron-size, 12px);
   flex-shrink: 0;
-  color: var(--muted);
+  color: var(--gb-chevron-color, var(--muted));
 }
 .gb-chevron-svg {
-  width: 10px;
-  height: 10px;
+  width: var(--gb-chevron-size, 12px);
+  height: var(--gb-chevron-size, 12px);
   display: block;
+  transition: var(--gb-chevron-transition, transform 0.16s ease);
 }
 .collapse-slot { display: flow-root; }
 .collapse-slot:empty { display: none; }
@@ -845,8 +850,8 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   flex-shrink: 0;
 }
 .me-expand-btn .gb-chevron-svg {
-  width: 12px;
-  height: 12px;
+  width: var(--gb-chevron-size, 12px);
+  height: var(--gb-chevron-size, 12px);
 }
 /* Keep the controls laid out while collapsed so opening only changes the grid track. */
 .me-drawer-slot {

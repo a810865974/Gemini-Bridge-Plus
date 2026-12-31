@@ -150,18 +150,12 @@ class GeminiWebResult:
     net_tap_diag: list[str] = field(default_factory=list)
 
 
-_HEAVY = re.compile(
-    r"审计|架构|排错|根因|严格检查|深度分析|推导|证明|重构方案|对比权衡|"
-    r"audit|architecture|root\s*cause|deep\s*analysis|proof", re.I,
-)
-_ROUTES = {"light": ("fast", "medium"), "standard": ("deep", "medium"), "heavy": ("deep", "high")}
+_DEFAULT_ROUTE = ("deep", "medium")
 
 
 def classify_gemini_web_complexity(prompt: str) -> Literal["light", "standard", "heavy"]:
-    text = prompt.strip()
-    if len(text) > 1500 or _HEAVY.search(text):
-        return "heavy"
-    return "light" if len(text) < 300 else "standard"
+    del prompt
+    return "standard"
 
 
 def resolve_gemini_web_route(
@@ -169,7 +163,7 @@ def resolve_gemini_web_route(
     explicit_model: str = "", explicit_effort: str = "",
 ) -> dict[str, str]:
     complexity = classify_gemini_web_complexity(prompt)
-    default_model, default_effort = _ROUTES[complexity]
+    default_model, default_effort = _DEFAULT_ROUTE
     model = (explicit_model or "").strip()
     if not model or model.lower() == "auto":
         model = (model_policy or "").strip()
@@ -1675,16 +1669,12 @@ class GeminiWebDriver:
                     if was_dirty:
                         self.pool.consume_dirty(lease.tab_id)
                     previous = self._tab_modes.get(lease.tab_id)
-                    # An attached tab may predate this driver. Only force heavy requests in that case.
-                    rank = tuple(_ROUTES)
-                    escalated = rank.index(complexity) > rank.index(previous[0] if previous else "standard")
                     skip = bool(
                         not strict_model
                         and skip_if_followup
                         and tab_id == lease.tab_id
                         and not reset
                         and not did_load
-                        and not escalated
                     )
                     if skip and previous:
                         _, result.model_applied, result.thinking_level_applied = previous

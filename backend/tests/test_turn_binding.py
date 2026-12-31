@@ -115,7 +115,8 @@ class TestTurnBinding(unittest.TestCase):
                 mapping = turn_binding.get_card_mapping(db, "chat_bind", RID_A)
                 self.assertIsNotNone(mapping)
                 self.assertEqual(mapping["first_visible_seq"], acts[call_done][0])
-                self.assertEqual(mapping["card_id"], f"ops_{acts[call_done][0]}")
+                self.assertEqual(mapping["card_id"], row_done["card_id"])
+                self.assertEqual(row_done["card_id"], Store.tool_call(db, "inst", call_live)["card_id"])
 
     def test_confirm_never_overwrites_non_empty_turn_id_or_mismatched_submission(self) -> None:
         conn = sqlite3.connect(":memory:")

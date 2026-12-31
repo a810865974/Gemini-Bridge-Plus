@@ -1,51 +1,31 @@
 (() => {
   "use strict";
 
-  const DIFF_LABELS = { low: "低", medium: "中", high: "高" };
-  const COMMIT_LABELS = {
-    manual: "手动提交",
-    auto_end: "完工提交",
-    auto_step: "逐段提交",
-    auto: "完工提交",
-  };
+  const {
+    DIFF_LABELS,
+    COMMIT_LABELS,
+    REVIEWER_LABELS,
+    normReviewers,
+    resolveStepReviewers,
+    statusMeta,
+  } = window.GBPlanCommon;
+
   const AUTHOR_PILL_LABELS = {
     agy: "AGY编写",
     codex: "Codex编写",
     gemini_web: "分身编写",
     host: "主控编写",
   };
-  const REVIEWER_ORDER = ["self", "scout", "gemini", "copilot"];
-  const REVIEWER_LABELS = {
-    self: "自审自检",
-    scout: "小模型复核",
-    gemini: "Gemini外审",
-    copilot: "Copilot外审",
-  };
   const PLAN_MODE_TIPS = {
     off: "规划门禁：已关闭",
     major: "规划门禁：重要改动",
     strict: "规划门禁：严格门禁",
   };
+  const FALLBACK_CHEVRON_SVG = '<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>';
 
   function normPlanMode(raw) {
     const val = String(raw || "off").trim().toLowerCase();
     return val === "major" || val === "strict" ? val : "off";
-  }
-
-  function normReviewers(raw) {
-    const arr = Array.isArray(raw)
-      ? raw
-      : String(raw || "").split(/[+,，、\s]+/);
-    const found = new Set();
-    for (const item of arr) {
-      const tok = String(item || "").trim().toLowerCase();
-      if (!tok || tok === "none" || tok === "off" || tok === "无" || tok === "无审核") continue;
-      if (tok === "self" || tok.includes("self") || tok.includes("自审") || tok.includes("自检")) found.add("self");
-      if (tok.includes("scout") || tok.includes("小模型")) found.add("scout");
-      if (tok.includes("gemini")) found.add("gemini");
-      if (tok.includes("copilot")) found.add("copilot");
-    }
-    return REVIEWER_ORDER.filter((k) => found.has(k));
   }
 
   function formatAuthorPill(raw) {
@@ -56,47 +36,6 @@
   function formatDiffPill(raw) {
     const key = String(raw || "").trim().toLowerCase();
     return DIFF_LABELS[key] || "中";
-  }
-
-  function statusMeta(plan) {
-    const steps = Array.isArray(plan.steps) ? plan.steps : [];
-    const inProg = steps.find((s) => s && s.status === "in_progress");
-    const interrupted = plan.status === "active" && Boolean(inProg && String(inProg.note || "").startsWith("[中断"));
-    if (interrupted) {
-      return {
-        cls: "st-interrupted",
-        label: "中断可续",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 2.5A5.5 5.5 0 1 1 3.2 5.2"/><path d="M3 2.5v3h3"/></svg>',
-      };
-    }
-    const map = {
-      active: {
-        cls: "st-active",
-        label: "执行中",
-        svg: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2Z"/></svg>',
-      },
-      pending_approval: {
-        cls: "st-pending",
-        label: "待审批",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.1 1.3" stroke-linecap="round"/></svg>',
-      },
-      paused: {
-        cls: "st-paused",
-        label: "已暂停",
-        svg: '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="3.2" width="2.8" height="9.6" rx="0.8"/><rect x="9.2" y="3.2" width="2.8" height="9.6" rx="0.8"/></svg>',
-      },
-      done: {
-        cls: "st-done",
-        label: "已完成",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.3 3 3 6-6.3"/></svg>',
-      },
-      draft: {
-        cls: "st-draft",
-        label: "草稿",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3 .8.8-3 7.5-7.3Z"/></svg>',
-      },
-    };
-    return map[plan.status] || map.draft;
   }
 
   window.createHudPlanController = function createHudPlanController({
@@ -112,6 +51,7 @@
       quickFocused: false,
       loadedProject: "",
       configLoaded: false,
+      loadGen: 0,
     };
 
     function getActiveTab() {
@@ -218,7 +158,6 @@
           plan.reviewer_engines ?? plan.reviewer_engine,
         )}</div>`;
       }
-      const planRevs = plan.reviewer_engines ?? plan.reviewer_engine;
       const blocks = steps.map((s, idx) => {
         const st = String(s?.status || "pending");
         const isInterrupted = st === "in_progress" && String(s?.note || "").startsWith("[中断");
@@ -234,9 +173,7 @@
         const mark = st === "done" ? "✓" : st === "in_progress" ? "▶" : st === "skipped" ? "–" : "○";
         const effDiff = String(s?.difficulty || "").trim() || plan.difficulty || "medium";
         const effAuthor = String(s?.author_engine || "").trim() || plan.author_engine || "";
-        const hasStepRev = Array.isArray(s?.reviewer_engines)
-          || Boolean(String(s?.reviewer_engine || "").trim());
-        const effRevs = hasStepRev ? (s.reviewer_engines ?? s.reviewer_engine) : planRevs;
+        const effRevs = resolveStepReviewers(plan, s);
         const title = String(s?.title || s?.id || `阶段 ${idx + 1}`);
         const tip = String(s?.note || title);
         return `
@@ -321,10 +258,12 @@
         parts.push(`<div class="plan-group"><div class="plan-group-hd">已暂停 (${paused.length})</div>${paused.map(renderPlanCard).join("")}</div>`);
       }
       if (done.length) {
+        const chevronSvg = (typeof window !== "undefined" && window.GBUiCommon?.CHEVRON_SVG) || FALLBACK_CHEVRON_SVG;
         parts.push(`
           <div class="plan-group">
-            <button type="button" class="plan-group-toggle" data-plan-toggle-done="1">
-              <span>${pState.doneExpanded ? "▾" : "▸"} 已完成 (${done.length})</span>
+            <button type="button" class="plan-group-toggle" data-plan-toggle-done="1" aria-expanded="${pState.doneExpanded ? "true" : "false"}">
+              <span class="gb-chevron-wrap${pState.doneExpanded ? " is-expanded" : ""}" aria-hidden="true">${chevronSvg}</span>
+              <span>已完成 (${done.length})</span>
             </button>
             ${pState.doneExpanded ? done.map(renderPlanCard).join("") : ""}
           </div>`);
@@ -343,7 +282,9 @@
     async function loadPlans(force = false) {
       const pid = state.selectedProjectId || "";
       if (!force && pState.loadedProject === pid && pState.plans.length && !pState.planSummary) return;
+      const gen = ++pState.loadGen;
       const res = await dispatch("plans.list", { projectId: pid });
+      if (gen !== pState.loadGen || pid !== (state.selectedProjectId || "")) return;
       if (res?.ok && Array.isArray(res.data?.items)) {
         pState.plans = res.data.items;
         pState.loadedProject = pid;

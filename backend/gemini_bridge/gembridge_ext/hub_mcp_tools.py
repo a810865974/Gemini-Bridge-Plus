@@ -1075,7 +1075,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, stat
         engines: list[str] | None = None,
         wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """只读咨询或审查，不修改文件。代码审查传 review=true；并发咨询用 engines 指定引擎列表（不含 auto），同范围追问可复用 conversation_id。"""
+        """只读咨询或审查，不修改文件。代码审查传 review=true；并发咨询用 engines 指定引擎列表（不含 auto），同范围追问可复用 conversation_id。调用 gemini_web 时按难度显式传 model/effort，缺省兜底中档不自动升 high。"""
         if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
             project_id, _, root = ctx.projects.select(project, None)
             return await _start_agent_job(
@@ -1133,7 +1133,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, stat
         plan_step_id: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """委派工作区编辑。默认 engine="auto" 遵循当前动态策略；仅用户明确指定引擎时传 explicit_override=true。用 target_files/anchors 限定范围，优先传 verify_cmds 由宿主验证。"""
+        """委派工作区编辑。默认 engine="auto" 遵循当前动态策略；仅用户明确指定引擎时传 explicit_override=true。用 target_files/anchors 限定范围，优先传 verify_cmds 由宿主验证；派 gemini_web 按难度显式传 model/effort，缺省兜底中档不自动升 high。"""
         project_id, _, root = ctx.projects.select(project, None)
         step_id = str(plan_step_id or "").strip()
         try:

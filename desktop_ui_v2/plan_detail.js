@@ -2,46 +2,31 @@
   "use strict";
 
   const { api, dispatch, esc, toast: rawToast, applyTheme, syncSavedTheme, showConfirm } = window.GBUiCommon;
+  const {
+    REVIEW_TIMING_OPTIONS,
+    COMMIT_OPTIONS,
+    AUTHOR_OPTIONS,
+    STEP_AUTHOR_OPTIONS,
+    REVIEWER_CHIPS,
+    DIFF_LABELS,
+    AUTHOR_LABELS,
+    REVIEWER_LABELS,
+    STEP_STATUS_LABELS,
+    normCommitMode,
+    normReviewTiming,
+    normDifficulty,
+    normReviewers,
+    normReviewersOrNull,
+    resolveStepReviewers,
+    toggleDraftReviewer,
+    buildOptions: rawBuildOptions,
+    statusMeta,
+    renderBulletsHtml: rawRenderBulletsHtml,
+    buildReviewCoverageText,
+  } = window.GBPlanCommon;
+  const renderBulletsHtml = (raw) => rawRenderBulletsHtml(raw, esc);
+  const buildOptions = (options, current) => rawBuildOptions(options, current, esc);
   const toast = (msg, isErr = false) => rawToast(msg, isErr, 3000);
-
-  const REVIEW_TIMING_OPTIONS = [
-    ["end", "完成后统一审"],
-    ["per_step", "每阶段立即审"],
-  ];
-  const COMMIT_OPTIONS = [
-    ["manual", "手动提交"],
-    ["auto_end", "全部完成后自动提交"],
-    ["auto_step", "每阶段完成后自动提交"],
-  ];
-  const AUTHOR_OPTIONS = [
-    ["", "自动路由"],
-    ["agy", "AGY"],
-    ["codex", "Codex"],
-    ["gemini_web", "分身"],
-    ["host", "主控"],
-  ];
-  const STEP_AUTHOR_OPTIONS = [
-    ["", "沿用默认"],
-    ["agy", "AGY"],
-    ["codex", "Codex"],
-    ["gemini_web", "分身"],
-    ["host", "主控"],
-  ];
-  const REVIEWER_CHIPS = [
-    ["self", "自审自检"],
-    ["scout", "小模型复核"],
-    ["gemini", "Gemini 外审"],
-    ["copilot", "Copilot 外审"],
-  ];
-  const DIFF_LABELS = { low: "低", medium: "中", high: "高" };
-  const AUTHOR_LABELS = { agy: "AGY", codex: "Codex", gemini_web: "分身", host: "主控" };
-  const REVIEWER_LABELS = {
-    self: "自审自检",
-    scout: "小模型复核",
-    gemini: "Gemini 外审",
-    copilot: "Copilot 外审",
-  };
-  const STEP_STATUS_LABELS = { done: "已完成", in_progress: "进行中", skipped: "已跳过", pending: "待执行" };
   const REVIEW_HELPER_NOTE = "自审自检与小模型复核每阶段当下执行；外审按顶层时机统一或逐段执行";
 
   const state = {
@@ -54,38 +39,6 @@
     loadGen: 0,
   };
 
-  function normCommitMode(raw) {
-    const val = String(raw || "manual").trim().toLowerCase();
-    if (val === "auto") return "auto_end";
-    return val === "auto_end" || val === "auto_step" ? val : "manual";
-  }
-
-  function normReviewTiming(raw) {
-    const val = String(raw || "end").trim().toLowerCase();
-    return val === "per_step" ? "per_step" : "end";
-  }
-
-  function normDifficulty(raw, fallback = "medium") {
-    const val = String(raw || "").trim().toLowerCase();
-    return val === "low" || val === "medium" || val === "high" ? val : fallback;
-  }
-
-  function normReviewers(raw) {
-    const arr = Array.isArray(raw)
-      ? raw
-      : String(raw || "").split(/[+,，、;/|\s]+/);
-    const found = new Set();
-    for (const item of arr) {
-      const tok = String(item || "").trim().toLowerCase();
-      if (!tok || tok === "none" || tok === "off" || tok === "无" || tok === "无审核") continue;
-      if (tok === "self" || tok.includes("self") || tok.includes("自审") || tok.includes("自检")) found.add("self");
-      if (tok.includes("scout") || tok.includes("小模型")) found.add("scout");
-      if (tok.includes("gemini")) found.add("gemini");
-      if (tok.includes("copilot")) found.add("copilot");
-    }
-    return REVIEWER_CHIPS.map(([k]) => k).filter((k) => found.has(k));
-  }
-
   function stepNavKey(step, idx) {
     const sid = String(step?.id || "").trim();
     return `step:${sid || idx + 1}`;
@@ -96,7 +49,9 @@
     const steps = (Array.isArray(plan.steps) ? plan.steps : []).map((s) => ({
       id: String(s?.id || ""),
       author_engine: String(s?.author_engine || ""),
-      reviewer_engines: normReviewers(s?.reviewer_engines ?? s?.reviewer_engine),
+      reviewer_engines: normReviewersOrNull(
+        s?.reviewer_engines !== undefined ? s.reviewer_engines : s?.reviewer_engine,
+      ),
     }));
     return {
       review_timing: normReviewTiming(plan.review_timing),
@@ -107,74 +62,8 @@
     };
   }
 
-  function parsePlainBullets(raw) {
-    const text = String(raw || "")
-      .replace(/\\r\\n/g, "\n")
-      .replace(/\\n/g, "\n")
-      .replace(/\r\n/g, "\n");
-    return text
-      .split("\n")
-      .map((line) => line.trim().replace(/^[-•*·]\s*/, "").trim())
-      .filter(Boolean);
-  }
-
-  function renderBulletsHtml(raw) {
-    const items = parsePlainBullets(raw);
-    if (!items.length) return '<span class="pd-muted-hint">未填写</span>';
-    return `<ul class="pd-bullet-list">${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`;
-  }
-
-  function statusMeta(plan) {
-    const steps = Array.isArray(plan?.steps) ? plan.steps : [];
-    const inProg = steps.find((s) => s && s.status === "in_progress");
-    const interrupted = plan?.status === "active" && Boolean(inProg && String(inProg.note || "").startsWith("[中断"));
-    if (interrupted) {
-      return {
-        cls: "st-interrupted",
-        label: "中断可续",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 2.5A5.5 5.5 0 1 1 3.2 5.2"/><path d="M3 2.5v3h3"/></svg>',
-      };
-    }
-    const map = {
-      active: {
-        cls: "st-active",
-        label: "执行中",
-        svg: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2Z"/></svg>',
-      },
-      pending_approval: {
-        cls: "st-pending",
-        label: "待审批",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.1 1.3" stroke-linecap="round"/></svg>',
-      },
-      paused: {
-        cls: "st-paused",
-        label: "已暂停",
-        svg: '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="3.2" width="2.8" height="9.6" rx="0.8"/><rect x="9.2" y="3.2" width="2.8" height="9.6" rx="0.8"/></svg>',
-      },
-      done: {
-        cls: "st-done",
-        label: "已完成",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.3 3 3 6-6.3"/></svg>',
-      },
-      draft: {
-        cls: "st-draft",
-        label: "草稿",
-        svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3 .8.8-3 7.5-7.3Z"/></svg>',
-      },
-    };
-    return map[plan?.status] || map.draft;
-  }
-
   function isEditable(plan) {
     return Boolean(plan && (plan.status === "draft" || plan.status === "pending_approval"));
-  }
-
-  function buildOptions(options, current) {
-    const val = String(current ?? "");
-    const list = options.some(([k]) => k === val) ? options : [...options, [val, val]];
-    return list
-      .map(([k, label]) => `<option value="${esc(k)}"${k === val ? " selected" : ""}>${esc(label)}</option>`)
-      .join("");
   }
 
   function setFooterStatus(text, tone = "") {
@@ -185,6 +74,8 @@
   }
 
   function confirmModal(title, body, okLabel = "确认", danger = false) {
+    const inputEl = document.getElementById("pd-modal-input");
+    if (inputEl) inputEl.classList.add("hidden");
     const okBtn = document.getElementById("pd-modal-ok");
     if (okBtn) {
       okBtn.className = danger ? "btn btn-danger-soft btn-sm" : "btn btn-primary btn-sm";
@@ -201,17 +92,71 @@
     });
   }
 
-  function renderReviewerChips(selected, { scope, stepIndex = -1, disabled = false }) {
+  function promptWaiveReasonModal(planTitle) {
+    return new Promise((resolve) => {
+      const $ = (id) => document.getElementById(id);
+      const [backdrop, titleEl, bodyEl, inputEl, okBtn, cancelBtn] = [
+        $("pd-modal"), $("pd-modal-title"), $("pd-modal-body"),
+        $("pd-modal-input"), $("pd-modal-ok"), $("pd-modal-cancel"),
+      ];
+      if (!backdrop || !titleEl || !bodyEl || !inputEl || !okBtn || !cancelBtn) { resolve(null); return; }
+      titleEl.textContent = "强制结单（豁免审核门禁）";
+      bodyEl.textContent = `确认强制结单「${planTitle}」？仅豁免可豁免审核阻塞项，请填写豁免原因（必填）：`;
+      inputEl.value = "";
+      inputEl.classList.remove("hidden");
+      okBtn.textContent = "确认强制结单";
+      okBtn.className = "btn btn-danger-soft btn-sm";
+      cancelBtn.textContent = "取消";
+      backdrop.classList.remove("hidden");
+      setTimeout(() => inputEl.focus(), 0);
+      const cleanup = (val) => {
+        backdrop.classList.add("hidden");
+        inputEl.classList.add("hidden");
+        okBtn.removeEventListener("click", onOk);
+        cancelBtn.removeEventListener("click", onCancel);
+        backdrop.removeEventListener("click", onBackdrop);
+        document.removeEventListener("keydown", onKeyDown, true);
+        resolve(val);
+      };
+      const onOk = () => {
+        const reason = inputEl.value.trim();
+        if (!reason) { toast("请填写豁免原因", true); inputEl.focus(); return; }
+        cleanup(reason);
+      };
+      const onCancel = () => cleanup(null);
+      const onBackdrop = (ev) => { if (ev.target === backdrop) cleanup(null); };
+      const onKeyDown = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); cleanup(null); } };
+      okBtn.addEventListener("click", onOk);
+      cancelBtn.addEventListener("click", onCancel);
+      backdrop.addEventListener("click", onBackdrop);
+      document.addEventListener("keydown", onKeyDown, true);
+    });
+  }
+
+  function renderReviewerChips(selected, { scope, stepIndex = -1, disabled = false, inheritedReviewers = [] }) {
+    if (scope === "step") {
+      const isInherit = selected === null || selected === undefined;
+      const inheritedSet = new Set(normReviewers(inheritedReviewers));
+      const activeSet = isInherit ? new Set() : new Set(normReviewers(selected));
+      const inheritBtn = `<button type="button" class="pd-rev-chip pd-rev-chip-inherit" aria-pressed="${isInherit ? "true" : "false"}" data-rev-scope="step" data-step-idx="${stepIndex}" data-rev-key="__inherit__"${disabled ? " disabled" : ""}>沿用默认</button>`;
+      const chips = REVIEWER_CHIPS.map(([key, label]) => {
+        const pressed = !isInherit && activeSet.has(key) ? "true" : "false";
+        const inhCls = isInherit && inheritedSet.has(key) ? " is-inherited" : "";
+        const inhTitle = isInherit && inheritedSet.has(key) ? ' title="沿用顶层默认复审方"' : "";
+        return `<button type="button" class="pd-rev-chip${inhCls}" aria-pressed="${pressed}" data-rev-scope="step" data-step-idx="${stepIndex}" data-rev-key="${esc(key)}"${inhTitle}${disabled ? " disabled" : ""}>${esc(label)}</button>`;
+      }).join("");
+      const hint = isInherit
+        ? (inheritedSet.size === 0 ? '<span class="pd-muted-hint" data-rev-empty-hint>沿用默认（无审核）</span>' : "")
+        : (activeSet.size === 0 ? '<span class="pd-muted-hint" data-rev-empty-hint>无审核</span>' : "");
+      return `<div class="pd-chip-group" data-rev-group="step-${stepIndex}">${inheritBtn}${chips}${hint}</div>`;
+    }
     const activeSet = new Set(normReviewers(selected));
     const chips = REVIEWER_CHIPS.map(([key, label]) => {
       const pressed = activeSet.has(key) ? "true" : "false";
-      const attrs = scope === "global"
-        ? `data-rev-scope="global" data-rev-key="${esc(key)}"`
-        : `data-rev-scope="step" data-step-idx="${stepIndex}" data-rev-key="${esc(key)}"`;
-      return `<button type="button" class="pd-rev-chip" aria-pressed="${pressed}" ${attrs}${disabled ? " disabled" : ""}>${esc(label)}</button>`;
+      return `<button type="button" class="pd-rev-chip" aria-pressed="${pressed}" data-rev-scope="global" data-rev-key="${esc(key)}"${disabled ? " disabled" : ""}>${esc(label)}</button>`;
     }).join("");
     const hint = activeSet.size === 0 ? '<span class="pd-muted-hint" data-rev-empty-hint>无审核</span>' : "";
-    return `<div class="pd-chip-group" data-rev-group="${scope === "global" ? "global" : `step-${stepIndex}`}">${chips}${hint}</div>`;
+    return `<div class="pd-chip-group" data-rev-group="global">${chips}${hint}</div>`;
   }
 
   function renderHeader(plan) {
@@ -258,10 +203,15 @@
       btns.push('<button type="button" class="btn btn-primary btn-sm" data-pd-action="activate">同意并激活</button>');
     } else if (plan.status === "active") {
       btns.push('<button type="button" class="btn btn-secondary btn-sm" data-pd-action="pause">暂停</button>');
+      btns.push('<button type="button" class="btn btn-danger-soft btn-sm" data-pd-action="force_complete">强制结单（豁免）</button>');
     } else if (plan.status === "paused") {
       btns.push('<button type="button" class="btn btn-primary btn-sm" data-pd-action="resume">恢复执行</button>');
     }
-    btns.push('<button type="button" class="btn btn-secondary btn-sm" data-pd-action="archive">归档</button>');
+    if (plan.archived_at) {
+      btns.push('<button type="button" class="btn btn-secondary btn-sm" data-pd-action="unarchive">取消归档</button>');
+    } else {
+      btns.push('<button type="button" class="btn btn-secondary btn-sm" data-pd-action="archive">归档</button>');
+    }
     btns.push('<button type="button" class="btn btn-danger-soft btn-sm" data-pd-action="delete">删除</button>');
     actionsEl.innerHTML = btns.join("");
   }
@@ -371,6 +321,7 @@
           <div class="pd-reviewers-row">
             ${renderReviewerChips(draft.reviewer_engines, { scope: "global", disabled: !editable })}
           </div>
+          <div class="pd-rev-summary" id="pd-rev-coverage">各阶段实际审核覆盖：${esc(buildReviewCoverageText(plan, draft))}</div>
           <div class="pd-helper-note">${esc(REVIEW_HELPER_NOTE)}</div>
         </div>
       </section>
@@ -387,7 +338,9 @@
     const draft = state.draft || buildDraftFromPlan(plan);
     const stepDraft = draft.steps[idx] || {
       author_engine: String(step.author_engine || ""),
-      reviewer_engines: normReviewers(step.reviewer_engines ?? step.reviewer_engine),
+      reviewer_engines: normReviewersOrNull(
+        step.reviewer_engines !== undefined ? step.reviewer_engines : step.reviewer_engine,
+      ),
     };
     const editable = isEditable(plan);
     const st = String(step.status || "pending");
@@ -413,18 +366,24 @@
             <select class="input" data-step-field="author_engine" data-step-idx="${idx}">${buildOptions(STEP_AUTHOR_OPTIONS, stepDraft.author_engine)}</select>
           </label>
           <div class="pd-inline-ctl"><span>复审方</span>
-            ${renderReviewerChips(stepDraft.reviewer_engines, { scope: "step", stepIndex: idx, disabled: false })}
+            ${renderReviewerChips(stepDraft.reviewer_engines, {
+              scope: "step",
+              stepIndex: idx,
+              disabled: false,
+              inheritedReviewers: draft.reviewer_engines,
+            })}
           </div>
         </div>`;
     } else {
       const pills = [];
       const authorLabel = stepDraft.author_engine ? (AUTHOR_LABELS[stepDraft.author_engine] || stepDraft.author_engine) : "沿用默认";
       pills.push(`<span class="pill">编写: ${esc(authorLabel)}</span>`);
-      if (stepDraft.reviewer_engines.length) {
-        pills.push(`<span class="pill">复审: ${esc(stepDraft.reviewer_engines.map((k) => REVIEWER_LABELS[k] || k).join(" + "))}</span>`);
-      } else {
-        pills.push('<span class="pill">复审: 无审核</span>');
-      }
+      const isInherit = stepDraft.reviewer_engines === null || stepDraft.reviewer_engines === undefined;
+      const effRevs = resolveStepReviewers(draft, stepDraft);
+      const revText = effRevs.length
+        ? effRevs.map((k) => REVIEWER_LABELS[k] || k).join(" + ")
+        : "无审核";
+      pills.push(`<span class="pill">复审: ${esc(revText)}${isInherit ? "（沿用默认）" : ""}</span>`);
       if (step.job_id) pills.push(`<span class="pill">${esc(step.job_id)}</span>`);
       cfgHtml = `<div class="pd-step-pills">${pills.join("")}</div>`;
     }
@@ -503,16 +462,25 @@
     }
   }
 
+  function syncOverviewCoverage() {
+    const covEl = document.getElementById("pd-rev-coverage");
+    if (covEl && state.plan) {
+      covEl.textContent = `各阶段实际审核覆盖：${buildReviewCoverageText(state.plan, state.draft)}`;
+    }
+  }
+
   function collectUpdates() {
     const plan = state.plan;
     if (!plan) return null;
     const draft = state.draft || buildDraftFromPlan(plan);
-    const steps = (Array.isArray(plan.steps) ? plan.steps : []).map((step, idx) => {
+    const stepOverrides = {};
+    (Array.isArray(plan.steps) ? plan.steps : []).forEach((step, idx) => {
+      const sid = String(step?.id || "").trim();
       const sd = draft.steps[idx];
-      return {
-        ...step,
-        author_engine: sd ? sd.author_engine : String(step.author_engine || ""),
-        reviewer_engines: sd ? [...sd.reviewer_engines] : normReviewers(step.reviewer_engines ?? step.reviewer_engine),
+      if (!sid || !sd) return;
+      stepOverrides[sid] = {
+        author_engine: sd.author_engine,
+        reviewer_engines: sd.reviewer_engines === null ? null : [...sd.reviewer_engines],
       };
     });
     return {
@@ -520,7 +488,7 @@
       commit_mode: draft.commit_mode,
       author_engine: draft.author_engine,
       reviewer_engines: [...draft.reviewer_engines],
-      steps,
+      stepOverrides,
     };
   }
 
@@ -532,7 +500,7 @@
     renderPlan();
   }
 
-  const planFingerprint = (p) => (p ? JSON.stringify([p.id, p.updated_at, p.revision, p.approved_revision, p.status, p.change_version, p.steps]) : "");
+  const planFingerprint = (p) => (p ? JSON.stringify([p.id, p.updated_at, p.revision, p.approved_revision, p.status, p.archived_at, p.change_version, p.steps]) : "");
 
   async function loadPlan(planId, opts = {}) {
     const silent = Boolean(opts?.silent);
@@ -544,6 +512,12 @@
     if (!silent) setFooterStatus("正在加载...");
     const res = await dispatch("plans.get", { id: pid });
     if (gen !== state.loadGen) return;
+    if (silent && (state.dirty || state.busy)) {
+      if (state.dirty && res?.ok && res.data?.plan && planFingerprint(res.data.plan) !== planFingerprint(state.plan)) {
+        setFooterStatus("规划已更新，请刷新");
+      }
+      return;
+    }
     if (!res?.ok || !res.data?.plan) {
       if (silent) return;
       applyLoadedPlan(null, true);
@@ -579,105 +553,72 @@
     return true;
   }
 
+  async function handleActionFailure(res, fallbackMsg, planId) {
+    const msg = res?.error?.message || fallbackMsg;
+    const code = String(res?.error?.code || "");
+    setFooterStatus(msg, "err");
+    toast(msg, true);
+    if (/revision|conflict|stale|版本|冲突/i.test(`${code} ${msg}`)) {
+      const reload = await confirmModal(
+        "规划版本已更新",
+        `${msg}\n\n是否立即刷新加载最新版本？（当前未保存微调将被覆盖）`,
+        "立即刷新",
+        false,
+      );
+      if (reload) await loadPlan(planId);
+    }
+  }
+
   async function handleAction(action) {
     if (state.busy || !state.plan) return;
     const plan = state.plan;
     const id = plan.id;
+    const expectedRevision = plan.revision;
+    const finishPlan = async (res, failMsg, okMsg, toastMsg = okMsg) => {
+      if (!res?.ok || !res.data?.plan) { await handleActionFailure(res, failMsg, id); return; }
+      applyLoadedPlan(res.data.plan, false);
+      setFooterStatus(typeof okMsg === "function" ? okMsg(state.plan) : okMsg, "ok");
+      toast(toastMsg);
+    };
     state.busy = true;
     try {
       if (action === "save") {
-        const updates = collectUpdates();
         setFooterStatus("正在保存微调...");
-        const res = await dispatch("plans.update", { id, updates });
-        if (!res?.ok || !res.data?.plan) {
-          const msg = res?.error?.message || "保存失败";
-          setFooterStatus(msg, "err");
-          toast(msg, true);
-          return;
-        }
-        applyLoadedPlan(res.data.plan, false);
-        setFooterStatus(`已保存微调 · v${state.plan.revision || 1}`, "ok");
-        toast("已保存微调");
-        return;
-      }
-
-      if (action === "activate") {
-        const ok = await checkDirtyBeforeActivate(plan);
-        if (!ok) return;
-        const updates = collectUpdates();
+        const res = await dispatch("plans.update", { id, expectedRevision, updates: collectUpdates() });
+        await finishPlan(res, "保存失败", (p) => `已保存微调 · v${p.revision || 1}`, "已保存微调");
+      } else if (action === "activate") {
+        if (!(await checkDirtyBeforeActivate(plan))) return;
         setFooterStatus("正在激活规划...");
-        const res = await dispatch("plans.activate", { id, updates });
-        if (!res?.ok || !res.data?.plan) {
-          const msg = res?.error?.message || "激活失败";
-          setFooterStatus(msg, "err");
-          toast(msg, true);
-          return;
-        }
-        applyLoadedPlan(res.data.plan, false);
-        setFooterStatus("已激活规划", "ok");
-        toast("已激活规划");
-        return;
-      }
-
-      if (action === "pause") {
+        const res = await dispatch("plans.activate", { id, expectedRevision, updates: collectUpdates() });
+        await finishPlan(res, "激活失败", "已激活规划");
+      } else if (action === "pause") {
         setFooterStatus("正在暂停规划...");
-        const res = await dispatch("plans.pause", { id });
-        if (!res?.ok || !res.data?.plan) {
-          const msg = res?.error?.message || "暂停失败";
-          setFooterStatus(msg, "err");
-          toast(msg, true);
-          return;
-        }
-        applyLoadedPlan(res.data.plan, false);
-        setFooterStatus("已暂停规划", "ok");
-        toast("已暂停规划");
-        return;
-      }
-
-      if (action === "resume") {
-        const ok = await checkDirtyBeforeActivate(plan);
-        if (!ok) return;
+        await finishPlan(await dispatch("plans.pause", { id }), "暂停失败", "已暂停规划");
+      } else if (action === "resume") {
+        if (!(await checkDirtyBeforeActivate(plan))) return;
         setFooterStatus("正在恢复执行...");
-        const res = await dispatch("plans.activate", { id });
-        if (!res?.ok || !res.data?.plan) {
-          const msg = res?.error?.message || "恢复执行失败";
-          setFooterStatus(msg, "err");
-          toast(msg, true);
-          return;
-        }
-        applyLoadedPlan(res.data.plan, false);
-        setFooterStatus("已恢复执行", "ok");
-        toast("已恢复执行");
-        return;
-      }
-
-      if (action === "archive") {
-        setFooterStatus("正在归档...");
-        const res = await dispatch("plans.archive", { id, archived: true });
-        if (!res?.ok) {
-          const msg = res?.error?.message || "归档失败";
-          setFooterStatus(msg, "err");
-          toast(msg, true);
-          return;
-        }
+        await finishPlan(await dispatch("plans.activate", { id, expectedRevision }), "恢复执行失败", "已恢复执行");
+      } else if (action === "force_complete") {
+        const waiveReason = await promptWaiveReasonModal(plan.title || id);
+        if (!waiveReason) return;
+        setFooterStatus("正在强制结单...");
+        const res = await dispatch("plans.complete", { id, expectedRevision, force: true, waiveReason });
+        await finishPlan(res, "强制结单失败", "已强制结单（豁免）");
+      } else if (action === "archive" || action === "unarchive") {
+        const archived = action === "archive";
+        setFooterStatus(archived ? "正在归档..." : "正在取消归档...");
+        const res = await dispatch("plans.archive", { id, archived });
+        if (!res?.ok) { await handleActionFailure(res, archived ? "归档失败" : "取消归档失败", id); return; }
         if (res.data?.plan) applyLoadedPlan(res.data.plan, false);
         else { state.dirty = false; renderPlan(); }
-        setFooterStatus("已归档规划", "ok");
-        toast("已归档规划");
-        return;
-      }
-
-      if (action === "delete") {
-        const ok = await confirmModal("删除规划", `确认永久删除「${plan.title || id}」？`, "确认删除", true);
-        if (!ok) return;
+        const okText = archived ? "已归档规划" : "已取消归档";
+        setFooterStatus(okText, "ok");
+        toast(okText);
+      } else if (action === "delete") {
+        if (!(await confirmModal("删除规划", `确认永久删除「${plan.title || id}」？`, "确认删除", true))) return;
         setFooterStatus("正在删除...");
         const res = await dispatch("plans.delete", { id });
-        if (!res?.ok) {
-          const msg = res?.error?.message || "删除失败";
-          setFooterStatus(msg, "err");
-          toast(msg, true);
-          return;
-        }
+        if (!res?.ok) { await handleActionFailure(res, "删除失败", id); return; }
         state.planId = "";
         applyLoadedPlan(null, true);
         setFooterStatus("已删除规划", "ok");
@@ -686,13 +627,6 @@
     } finally {
       state.busy = false;
     }
-  }
-
-  function toggleDraftReviewer(list, key) {
-    const set = new Set(normReviewers(list));
-    if (set.has(key)) set.delete(key);
-    else set.add(key);
-    return REVIEWER_CHIPS.map(([k]) => k).filter((k) => set.has(k));
   }
 
   function bindEvents() {
@@ -718,19 +652,35 @@
       if (!chip || chip.disabled || !state.draft) return;
       const key = String(chip.dataset.revKey || "");
       if (!key) return;
+      const groupEl = chip.closest("[data-rev-group]");
       if (chip.dataset.revScope === "global") {
         state.draft.reviewer_engines = toggleDraftReviewer(state.draft.reviewer_engines, key);
         const pressed = state.draft.reviewer_engines.includes(key) ? "true" : "false";
         chip.setAttribute("aria-pressed", pressed);
+        syncEmptyHint(groupEl);
+        syncOverviewCoverage();
       } else if (chip.dataset.revScope === "step") {
         const idx = Number(chip.dataset.stepIdx);
-        if (Number.isInteger(idx) && state.draft.steps[idx]) {
-          state.draft.steps[idx].reviewer_engines = toggleDraftReviewer(state.draft.steps[idx].reviewer_engines, key);
-          const pressed = state.draft.steps[idx].reviewer_engines.includes(key) ? "true" : "false";
-          chip.setAttribute("aria-pressed", pressed);
+        const sd = Number.isInteger(idx) ? state.draft.steps[idx] : null;
+        if (sd) {
+          if (key === "__inherit__") {
+            sd.reviewer_engines = null;
+          } else {
+            const base = sd.reviewer_engines === null
+              ? normReviewers(state.draft.reviewer_engines)
+              : sd.reviewer_engines;
+            sd.reviewer_engines = toggleDraftReviewer(base, key);
+          }
+          if (groupEl) {
+            groupEl.outerHTML = renderReviewerChips(sd.reviewer_engines, {
+              scope: "step",
+              stepIndex: idx,
+              disabled: false,
+              inheritedReviewers: state.draft.reviewer_engines,
+            });
+          }
         }
       }
-      syncEmptyHint(chip.closest("[data-rev-group]"));
       state.dirty = true;
       setFooterStatus("有未保存的微调");
     });
@@ -764,11 +714,21 @@
   let _broadcastTimer = null;
   window.__gbOpenPlanDetail = (planId) => loadPlan(planId);
   window.__gbOnStateChanged = () => {
-    if (!state.planId || state.dirty || state.busy) return;
+    if (!state.planId) return;
+    if (state.dirty) {
+      setFooterStatus("规划已更新，请刷新");
+      return;
+    }
+    if (state.busy) return;
     if (_broadcastTimer) clearTimeout(_broadcastTimer);
     _broadcastTimer = setTimeout(() => {
       _broadcastTimer = null;
-      if (state.planId && !state.dirty && !state.busy) loadPlan(state.planId, { silent: true }).catch(() => {});
+      if (!state.planId || state.busy) return;
+      if (state.dirty) {
+        setFooterStatus("规划已更新，请刷新");
+        return;
+      }
+      loadPlan(state.planId, { silent: true }).catch(() => {});
     }, 250);
   };
 

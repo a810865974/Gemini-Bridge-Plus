@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import logging
 import threading
 import time
+import uuid
 from typing import Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,13 @@ IdentityStatus = Literal["confirmed", "pending", "unknown"]
 
 @dataclass
 class _Turn:
+    card_id: str = ""
+    card_prompt: str = ""
+    card_rids: set[str] = field(default_factory=set)
+    past_rids: dict[str, str] = field(default_factory=dict)
+    card_claimed: bool = False
+    card_seq: int | None = None
+    card_tab: str = ""
     tid: str = ""
     identity_status: str = "unknown"
     seq: int | None = None
@@ -121,6 +129,70 @@ def _phase(cid: str, generating: bool, consent: bool) -> str:
     if generating:
         return "generating"
     return "idle" if cid else "unknown"
+
+
+def _observe_card(turn: _Turn, status: str, rid: str, prompt: str, seq: int | None, tab: str) -> str:
+    """Called under _LOCK. A pending submission owns its first RID, even after a DOM redraw."""
+    from .gemini_chat_probe import permission_choice
+
+    if not turn.card_id:
+        turn.card_id = "ops_" + uuid.uuid4().hex
+    if status == "unknown" or rid in turn.past_rids:
+        return turn.card_id
+    if prompt and permission_choice(prompt):
+        if rid:
+            turn.card_rids.add(rid)
+        if seq is not None:
+            turn.card_seq, turn.card_tab = seq, tab
+        return turn.card_id
+    comparable = tab == turn.card_tab and seq is not None and turn.card_seq is not None
+    advanced = comparable and seq > turn.card_seq
+    changed = bool(prompt and turn.card_prompt and prompt != turn.card_prompt)
+    fresh = bool(rid and rid not in turn.card_rids)
+    if comparable and seq < turn.card_seq:
+        return turn.card_id
+    # Re-observing an existing RID never rolls the execution back or forks it.
+    # A replacement RID at an unchanged DOM position is another response to this submission.
+    boundary = (status == "pending" and (advanced or changed)) or (
+        fresh and (advanced or changed or not comparable)
+    )
+    if boundary and (turn.card_rids or (status == "pending" and turn.card_claimed and turn.card_prompt)):
+        turn.past_rids.update(dict.fromkeys(turn.card_rids, turn.card_id))
+        turn.card_claimed = False
+        turn.card_rids.clear()
+        turn.card_id = "ops_" + uuid.uuid4().hex
+        turn.card_prompt = ""
+    if rid:
+        turn.card_rids.add(rid)
+    if prompt:
+        turn.card_prompt = prompt
+    if seq is not None:
+        turn.card_seq, turn.card_tab = seq, tab
+    return turn.card_id
+
+
+def execution_card(chat_id: str, rid: str = "", *, preferred: str = "", captured: str = "") -> str:
+    """Claim one owner under the observation lock, restoring persisted RID mappings on cold start."""
+    if not chat_id:
+        return ""
+    with _LOCK:
+        turn = _TURNS.setdefault(chat_id, _Turn())
+        if captured and turn.card_id and captured != turn.card_id:
+            return preferred or captured
+        if rid in turn.past_rids:
+            return turn.past_rids[rid]
+        if rid and rid not in turn.card_rids and (turn.card_rids or turn.identity_status == "pending"):
+            # Explicit out-of-band calls must not replace an observed submission.
+            if chat_id in _STATES_BY_CHAT:
+                return preferred or "ops_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{chat_id}/{rid}").hex
+            _observe_card(turn, "confirmed", rid, "", None, "")
+        if not turn.card_claimed and (preferred or captured):
+            turn.card_id = preferred or captured
+            snap = _STATES_BY_CHAT.get(chat_id)
+            if snap and snap.get("cardId") != turn.card_id:
+                _STATES_BY_CHAT[chat_id] = {**snap, "cardId": turn.card_id}
+        turn.card_claimed = True
+        return _observe_card(turn, "confirmed" if rid else "unknown", rid, "", None, "")
 
 
 def _resolve_obs_status(
@@ -256,25 +328,18 @@ def _apply_chat_observation(
     )
 
     if obs_status == "pending" and turn.identity_status == "confirmed" and turn.tid:
-        # Guard against transient RID disappearance on the same turn without new-submission evidence.
+        # Native RID confidence only. Execution ownership was already resolved independently.
         has_new_sub_evidence = bool(
             seq_advanced or unqualified_seq_advanced or (turn.seq is None and seq is not None)
         )
         if not has_new_sub_evidence:
             old_prompt = str(old.get("turnPrompt") or "")
-            same_turn_live = bool(
-                same_tab
-                and seq is not None
-                and turn.seq is not None
-                and seq == turn.seq
-                and old.get("identityStatus") == "confirmed"
-                and turn.tid not in turn.settled_rids
-                and turn.has_live_activity
-                and not (raw_prompt and old_prompt and raw_prompt != old_prompt)
-            )
-            if same_turn_live:
+            if (same_tab and seq is not None and seq == turn.seq and turn.has_live_activity
+                    and old.get("identityStatus") == "confirmed"
+                    and not (raw_prompt and old_prompt and raw_prompt != old_prompt)):
                 return turn.tid, "confirmed", (old_prompt or raw_prompt), turn.seq, turn.tab, pre_events, False, False, False
-            obs_status = "unknown"
+            if old.get("cardId") == turn.card_id:
+                obs_status = "unknown"
 
     if obs_status == "unknown":
         # Preserve historical metadata, mark identityStatus="unknown", never split or settle.
@@ -416,6 +481,11 @@ def publish_observation(
                 status_in, explicit, seq_advanced, turn, str(old.get("identityStatus") or ""), raw_prompt, seq,
                 generating=generating, consent=consent,
             )
+            if resolved_explicit in turn.past_rids or (
+                tab == turn.card_tab and seq is not None and turn.card_seq is not None and seq < turn.card_seq
+            ):
+                obs_status, resolved_explicit = "unknown", ""
+            card_id = _observe_card(turn, obs_status, resolved_explicit, raw_prompt, seq, tab)
             (
                 tid, resolved_status, prompt, resolved_seq, resolved_tab,
                 pre_events, emit_sub, emit_confirmed, ready,
@@ -435,6 +505,7 @@ def publish_observation(
         _REVISION += 1
         snapshot = {
             "chatId": cid,
+            "cardId": card_id if cid else "",
             "chatTitle": title or old.get("chatTitle", ""),
             "url": str(url or "").strip() or old.get("url", ""),
             "turnId": tid,
@@ -488,6 +559,10 @@ def notify_turn_tool_start(
         turn.has_live_activity = True
         snap = _STATES_BY_CHAT.get(cid)
         if explicit:
+            if explicit in turn.past_rids:
+                return explicit
+            if not turn.card_id:
+                _observe_card(turn, "confirmed", explicit, prompt, None, "")
             if explicit == turn.tid and turn.identity_status == "confirmed":
                 if snap is None or snap.get("identityStatus") == "confirmed":
                     return turn.tid

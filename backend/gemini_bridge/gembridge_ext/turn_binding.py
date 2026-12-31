@@ -96,11 +96,14 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
             dom_turn_seq INTEGER,
             submission_seq INTEGER NOT NULL DEFAULT 0,
             created_ts REAL NOT NULL,
-            boot_id TEXT NOT NULL DEFAULT ''
+            card_id TEXT NOT NULL DEFAULT '', boot_id TEXT NOT NULL DEFAULT ''
         )
         """
     )
-    if "boot_id" not in {str(r[1]) for r in conn.execute("PRAGMA table_info(pending_tool_bindings)").fetchall()}:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_tool_bindings)")}
+    if "card_id" not in cols:
+        conn.execute("ALTER TABLE pending_tool_bindings ADD COLUMN card_id TEXT NOT NULL DEFAULT ''")
+    if "boot_id" not in cols:
         conn.execute("ALTER TABLE pending_tool_bindings ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''")
     conn.execute(
         """
@@ -265,7 +268,7 @@ def _row_matches_turn(
     dom_seq: int | None,
     sub_seq: int,
 ) -> bool:
-    """Strictly match binding anchors; missing seq/submission/tab values are never wildcards."""
+    """Only legacy calls without an execution owner need the full observation tuple."""
     if (row_sub_seq <= 0 and row_dom_seq is None) or (sub_seq <= 0 and dom_seq is None):
         return False
     return row_tab == tab and row_sub_seq == sub_seq and row_dom_seq == dom_seq
@@ -281,7 +284,7 @@ def _prune_stale_pending(
     cid, sub = str(chat_id or "").strip(), max(0, int(current_submission_seq or 0))
     clauses, params = ["created_ts < ?"], [cutoff]
     if cid and sub > 0:
-        clauses.append("(chat_id = ? AND boot_id = ? AND submission_seq > 0 AND submission_seq < ?)")
+        clauses.append("(chat_id = ? AND boot_id = ? AND card_id='' AND submission_seq > 0 AND submission_seq < ?)")
         params.extend([cid, _BOOT_ID, sub])
     cur = conn.execute(f"DELETE FROM pending_tool_bindings WHERE {' OR '.join(clauses)}", params)  # noqa: S608
     return max(0, int(cur.rowcount or 0))
@@ -308,14 +311,14 @@ def record_pending_call(
     dom_turn_seq: int | None = None,
     submission_seq: int = 0,
     now: float | None = None,
-    store: Any = None,
+    store: Any = None, card_id: str = "",
 ) -> bool:
     """Record a tool call started before native RID confirmation; re-checks latest confirmed state."""
     cid = str(chat_id or "").strip()
     call_key = str(call_id or "").strip()
     seq_val = dom_turn_seq if type(dom_turn_seq) is int and dom_turn_seq >= 0 else None
     sub_val = max(0, int(submission_seq or 0))
-    if not cid or not call_key or (seq_val is None and sub_val <= 0):
+    if not cid or not call_key or (not card_id and seq_val is None and sub_val <= 0):
         return False
     ensure_tables(conn)
     ts = time.time() if now is None else float(now)
@@ -326,10 +329,10 @@ def record_pending_call(
     conn.execute(
         """
         INSERT OR REPLACE INTO pending_tool_bindings(
-            call_id, chat_id, tab_instance_id, dom_turn_seq, submission_seq, created_ts, boot_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            call_id, chat_id, tab_instance_id, dom_turn_seq, submission_seq, created_ts, boot_id, card_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (call_key, cid, tab, seq_val, sub_val, ts, _BOOT_ID),
+        (call_key, cid, tab, seq_val, sub_val, ts, _BOOT_ID, card_id),
     )
     _register_pending_target(cid, conn, store=store)
 
@@ -342,7 +345,7 @@ def record_pending_call(
             confirm_pending_for_turn(
                 conn,
                 chat_id=cid,
-                rid=str(snap["turnId"]),
+                rid=str(snap["turnId"]), card_id=snap.get("cardId", ""),
                 tab_instance_id=str(snap.get("tabInstanceId") or ""),
                 dom_turn_seq=snap.get("domTurnSeq"),
                 submission_seq=int(snap.get("submissionSeq") or 0),
@@ -357,17 +360,17 @@ def register_card_seq(
     chat_id: str,
     rid: str,
     seq: int,
-    org_key: str = "",
+    org_key: str = "", card_id: str = "",
     now: float | None = None,
 ) -> str:
-    """Persist and return the immutable card_id for (chat_id, rid) based on first visible activity.seq."""
+    """Persist and return the immutable card_id for (chat_id, rid) using seq only for untagged history."""
     cid = str(chat_id or "").strip()
     norm_rid = str(rid or "").strip()
     seq_int = int(seq or 0)
     if not cid or not norm_rid or seq_int <= 0:
         return ""
     ensure_tables(conn)
-    default_card = f"ops_{seq_int}"
+    default_card = card_id or f"ops_{seq_int}"
     ts = time.time() if now is None else float(now)
     conn.execute(
         """
@@ -390,12 +393,12 @@ def on_activity_inserted(
     chat_id: str,
     turn_id: str,
     action: str | None,
-    seq: int,
+    seq: int, card_id: str = "",
 ) -> str:
     """Register turn_cards mapping when a visible activity row already has confirmed chat_id + turn_id."""
     if not chat_id or not turn_id or not is_visible_ops_action(action):
         return ""
-    return register_card_seq(conn, chat_id=chat_id, rid=turn_id, seq=seq)
+    return register_card_seq(conn, chat_id=chat_id, rid=turn_id, seq=seq, card_id=card_id)
 
 
 def _active_call_matches_chat(
@@ -473,7 +476,7 @@ def confirm_pending_for_turn(
     conn: sqlite3.Connection,
     *,
     chat_id: str,
-    rid: str,
+    rid: str, card_id: str = "",
     tab_instance_id: str = "",
     dom_turn_seq: int | None = None,
     submission_seq: int = 0,
@@ -493,7 +496,7 @@ def confirm_pending_for_turn(
 
     rows = conn.execute(
         """
-        SELECT call_id, tab_instance_id, dom_turn_seq, submission_seq
+        SELECT call_id, tab_instance_id, dom_turn_seq, submission_seq, card_id
         FROM pending_tool_bindings
         WHERE chat_id=? AND (boot_id='' OR boot_id=?)
         ORDER BY created_ts ASC, call_id ASC
@@ -503,14 +506,9 @@ def confirm_pending_for_turn(
     matched_ids = [
         str(r[0])
         for r in rows
-        if _row_matches_turn(
-            str(r[1] or ""),
-            r[2] if type(r[2]) is int else None,
-            int(r[3] or 0),
-            tab=tab,
-            dom_seq=dom_seq,
-            sub_seq=sub_seq,
-        )
+        if (r[4] == card_id if r[4] and card_id else _row_matches_turn(
+            str(r[1] or ""), r[2], int(r[3] or 0), tab=tab, dom_seq=dom_seq, sub_seq=sub_seq,
+        ))
     ]
     if not matched_ids:
         return empty
@@ -537,6 +535,7 @@ def confirm_pending_for_turn(
             updated_activity += max(0, int(cur.rowcount or 0))
         conn.execute("DELETE FROM pending_tool_bindings WHERE call_id=?", (call_id,))
 
+    owner = card_id or next((r[4] for r in rows if r[4] and r[0] in matched_ids), "")
     card_id = ""
     if has_activity:
         act_rows = conn.execute(
@@ -545,7 +544,7 @@ def confirm_pending_for_turn(
         ).fetchall()
         for act_seq, act_action in act_rows:
             if act_seq is not None and is_visible_ops_action(act_action):
-                card_id = register_card_seq(conn, chat_id=cid, rid=norm_rid, seq=int(act_seq), now=now)
+                card_id = register_card_seq(conn, chat_id=cid, rid=norm_rid, seq=int(act_seq), now=now, card_id=owner)
                 break
 
     return {
@@ -609,72 +608,87 @@ def get_chat_card_mappings(conn: sqlite3.Connection, chat_id: str) -> dict[str, 
     }
 
 
-def resolve_tool_start(
-    *,
-    chat_path: str | None,
-    chat_title: str | None,
-    turn_id: str | None,
-    turn_prompt: str | None,
-) -> tuple[str | None, str | None, str | None, str | None, str | None, dict[str, Any] | None]:
-    """Resolve active Gemini chat/turn context for Store.start_tool_call without cross-chat or unknown leaks."""
-    provisional = not chat_path or chat_path.startswith("draft:")
-    observed: str | None = None
-    pending_meta: dict[str, Any] | None = None
-    if not (provisional or not (chat_title and turn_id and turn_prompt)):
-        return chat_path, chat_title, turn_id, turn_prompt, observed, pending_meta
-    try:
-        from . import gemini_chat_probe
+def job_origin(conn, job_id, chat_path):
+    """Look up the launch context before a poll can borrow a newer chat submission."""
+    from .gemini_chat_probe import parse_gemini_chat_url
 
-        ctx = gemini_chat_probe.get_active_gemini_chat(max_age=0.25)
-        cid = str(ctx.get("chatId") or "").strip()
-        ctx_status = str(ctx.get("identityStatus") or "").strip().lower()
-        ctx_tid = str(ctx.get("turnId") or "").strip() if ctx_status == "confirmed" else ""
-        if (
-            not cid
-            or (not provisional and gemini_chat_probe.parse_gemini_chat_url(chat_path) != cid)
-            or (turn_id and ctx_tid != turn_id)
-        ):
-            ctx = {}
-            cid = ""
-            ctx_status = ""
-            ctx_tid = ""
-        elif not chat_path:
+    cid = parse_gemini_chat_url(chat_path or "")
+    for table, path, order in (("activity", "'/app/' || chat_id", "seq"),
+                               ("active_tool_calls", "chat_path", "started")):
+        for predicate in ("job_id=?", "instr(',' || job_id || ',', ',' || ? || ',') > 0 AND job_id IS NOT NULL"):
+            row = conn.execute(
+                f"SELECT {path},chat_title,turn_id,turn_prompt,card_id FROM {table} "  # noqa: S608
+                f"WHERE {predicate} AND card_id IS NOT NULL ORDER BY {order} LIMIT 1", (job_id,),
+            ).fetchone()
+            if row and row[0] and (not cid or parse_gemini_chat_url(row[0]) == cid):
+                return tuple(row)
+    return None
+
+
+def resolve_tool_start(
+    *, chat_path: str | None, chat_title: str | None, turn_id: str | None, turn_prompt: str | None,
+    card_id: str = "", conn: sqlite3.Connection | None = None,
+) -> tuple[str | None, str | None, str | None, str | None, str | None, dict[str, Any] | None, str]:
+    """Capture the execution owner once. Unknown snapshots never supply a native RID."""
+    from . import gemini_chat_probe as probe
+
+    provisional = not chat_path or chat_path.startswith("draft:")
+    observed = pending = None
+    cid = "" if provisional else probe.parse_gemini_chat_url(chat_path)
+    if card_id and cid:
+        return chat_path, chat_title, turn_id, turn_prompt, None, None, card_id
+    ctx = {}
+    if provisional or not (chat_title and turn_id and turn_prompt):
+        try:
+            ctx = probe.get_active_gemini_chat(max_age=0.25) or {}
+        except Exception as exc:
+            logger.debug("resolve_tool_start context lookup failed: %s", exc)
+    active = str(ctx.get("chatId") or "").strip()
+    if provisional and active:
+        cid = active
+        if not chat_path:
             chat_path = f"/app/{cid}"
-        elif provisional:
+        else:
             observed = cid
-        if chat_title is None:
-            chat_title = ctx.get("chatTitle") or None
-        if turn_prompt is None:
-            turn_prompt = ctx.get("turnPrompt") or None
-        if cid and ctx:
-            if ctx_status == "confirmed":
-                resolved_tid = gemini_chat_probe.notify_turn_tool_start(
-                    cid,
-                    turn_prompt or ctx.get("turnPrompt") or "",
-                    turn_id=turn_id or ctx_tid,
-                )
-                if turn_id is None and resolved_tid:
-                    turn_id = resolved_tid
-            elif ctx_status == "pending":
-                gemini_chat_probe.notify_turn_tool_start(
-                    cid,
-                    turn_prompt or ctx.get("turnPrompt") or "",
-                    turn_id="",
-                )
-                sub_seq = max(0, int(ctx.get("submissionSeq") or 0))
-                dom_seq = ctx.get("domTurnSeq")
-                if turn_id is None:
-                    turn_id = ""
-                if not turn_id and (sub_seq > 0 or dom_seq is not None):
-                    pending_meta = {
-                        "chat_id": cid,
-                        "tab_instance_id": str(ctx.get("tabInstanceId") or "").strip(),
-                        "dom_turn_seq": dom_seq,
-                        "submission_seq": sub_seq,
-                    }
-    except Exception as exc:
-        logger.debug("resolve_tool_start context lookup failed: %s", exc)
-    return chat_path, chat_title, turn_id, turn_prompt, observed, pending_meta
+    if not cid:
+        return chat_path, chat_title, turn_id, turn_prompt, observed, None, card_id
+    if active != cid:
+        ctx = {}
+    status = ctx.get("identityStatus")
+    rid = ctx.get("turnId") if status == "confirmed" else ""
+    if turn_id and turn_id != rid:
+        ctx = {}
+        status = ""
+    if ctx:
+        chat_title = chat_title if chat_title is not None else ctx.get("chatTitle") or None
+        turn_prompt = turn_prompt if turn_prompt is not None else ctx.get("turnPrompt") or None
+        if status in ("confirmed", "pending"):
+            resolved = rid
+            try:
+                resolved = probe.notify_turn_tool_start(cid, turn_prompt or "", turn_id=rid or "")
+            except Exception as exc:
+                logger.debug("tool start notification failed: %s", exc)
+            if turn_id is None:
+                turn_id = resolved if status == "confirmed" else ""
+    mapped = get_card_mapping(conn, cid, turn_id) if conn is not None and turn_id else None
+    if conn is not None and not turn_id and status != "pending" and not ctx.get("turnId"):
+        # Recover a recent cold unknown observation without gluing onto ancient historical cards.
+        previous = conn.execute(
+            "SELECT card_id FROM activity WHERE chat_id=? AND card_id IS NOT NULL "
+            "AND COALESCE(started,created) >= ? "
+            "ORDER BY COALESCE(started,created) DESC, seq DESC LIMIT 1",
+            (cid, time.time() - 600.0),
+        ).fetchone()
+        if previous:
+            mapped = {"card_id": previous[0]}
+    card_id = card_id or gemini_client_state.execution_card(
+        cid, turn_id or "", preferred=mapped["card_id"] if mapped else "", captured=ctx.get("cardId", ""),
+    )
+    if status == "pending" and not turn_id:
+        pending = dict(chat_id=cid, tab_instance_id=ctx.get("tabInstanceId") or "",
+                       dom_turn_seq=ctx.get("domTurnSeq"), submission_seq=ctx.get("submissionSeq") or 0,
+                       card_id=card_id)
+    return chat_path, chat_title, turn_id, turn_prompt, observed, pending, card_id
 
 
 def _prune_registry_entries(chat_id: str, stale_entries: list[tuple[tuple[str, int], int]]) -> None:
@@ -709,7 +723,7 @@ def _reconcile_store_for_event(store: Any, event: dict[str, Any]) -> None:
             confirm_pending_for_turn(
                 conn,
                 chat_id=cid,
-                rid=rid,
+                rid=rid, card_id=event.get("cardId", ""),
                 tab_instance_id=str(event.get("tabInstanceId") or "").strip(),
                 dom_turn_seq=event.get("domTurnSeq"),
                 submission_seq=int(event.get("submissionSeq") or 0),
@@ -748,22 +762,7 @@ def _on_state_event(event: dict[str, Any]) -> None:
             if _is_in_tx(store):
                 _tls_deferred_events().setdefault(id(store), []).append(dict(event))
                 continue
-            try:
-                should_prune = False
-                with store.tx() as conn:
-                    confirm_pending_for_turn(
-                        conn,
-                        chat_id=cid,
-                        rid=rid,
-                        tab_instance_id=tab,
-                        dom_turn_seq=dom_seq,
-                        submission_seq=sub_seq,
-                    )
-                    should_prune = not has_active_pending_bindings(conn, cid)
-                if should_prune:
-                    stale_entries.append((key, captured_gen))
-            except Exception as exc:
-                logger.debug("turn_confirmed pending backfill failed for %s: %s", cid, exc)
+            _reconcile_store_for_event(store, event)
         else:
             if not db_path.is_file():
                 stale_entries.append((key, captured_gen))
@@ -777,7 +776,7 @@ def _on_state_event(event: dict[str, Any]) -> None:
                         confirm_pending_for_turn(
                             conn,
                             chat_id=cid,
-                            rid=rid,
+                            rid=rid, card_id=event.get("cardId", ""),
                             tab_instance_id=tab,
                             dom_turn_seq=dom_seq,
                             submission_seq=sub_seq,

@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,20 +23,10 @@ from gemini_bridge.permission_scope import Scope
 
 def _make_policy(*, scout_read: str = "smart", scout_audit: str = "smart", review: str = "smart") -> EffectivePolicy:
     return EffectivePolicy(
-        collab_mode="auto",
-        collab_plugin_enabled=True,
-        codex_enabled=True,
-        codex_auto_call=True,
-        agy_enabled=True,
-        agy_auto_call=True,
-        gemini_web_enabled=True,
-        copilot_web_enabled=True,
-        review_mode=review,
-        cw_review_mode="off",
-        git_auto_commit=False,
-        scout_plugin_enabled=True,
-        scout_read_mode=scout_read,
-        scout_audit_mode=scout_audit,
+        collab_mode="auto", collab_plugin_enabled=True, codex_enabled=True, codex_auto_call=True,
+        agy_enabled=True, agy_auto_call=True, gemini_web_enabled=True, copilot_web_enabled=True,
+        review_mode=review, cw_review_mode="off", git_auto_commit=False,
+        scout_plugin_enabled=True, scout_read_mode=scout_read, scout_audit_mode=scout_audit,
     )
 
 
@@ -51,6 +45,21 @@ class TestPlanStoreAndGate(unittest.TestCase):
         clear_store_cache()
         self._tmp.cleanup()
 
+    def _plan_tools(self, default_proj: str = "p1") -> dict[str, object]:
+        tools: dict[str, object] = {}
+
+        class _FakeMCP:
+            def tool(self, **_kw):
+                return lambda fn: (tools.__setitem__(fn.__name__, fn) or fn)
+
+        ctx = SimpleNamespace(
+            mcp=_FakeMCP(),
+            projects=SimpleNamespace(select=lambda p, _w: (p or default_proj, {}, self.proj_root)),
+            register_tools=lambda *_a, **_kw: None,
+        )
+        plan_gate.register_plan_tools(ctx, self.root)
+        return tools
+
     def test_single_active_per_project_and_submit_validation(self) -> None:
         # Missing reuse check/note fails on submit
         with self.assertRaises(ValueError):
@@ -60,22 +69,14 @@ class TestPlanStoreAndGate(unittest.TestCase):
             plan_store.upsert_plan(self.root, project_id="p1", title="", reuse_checked=True, submit=True, from_user=False)
 
         p1 = plan_store.upsert_plan(
-            self.root,
-            project_id="p1",
-            title="Plan A",
-            goal="Implement A",
-            reuse_note="Checked memory",
-            target_files=["src/a.py"],
-            steps=[{"id": "s1", "title": "Edit A"}],
-            submit=True,
-            from_user=False,
+            self.root, project_id="p1", title="Plan A", goal="Implement A", reuse_note="Checked memory",
+            target_files=["src/a.py"], steps=[{"id": "s1", "title": "Edit A"}], submit=True, from_user=False,
         )
         self.assertEqual(p1["status"], "pending_approval")
 
         # Activate with user overrides
         p1_active = plan_store.activate_plan(
-            self.root,
-            p1["id"],
+            self.root, p1["id"],
             updates={"difficulty": "high", "author_engine": "codex", "reviewer_engine": "小模型复核", "commit_mode": "auto"},
         )
         self.assertEqual(p1_active["status"], "active")
@@ -83,11 +84,20 @@ class TestPlanStoreAndGate(unittest.TestCase):
         self.assertEqual(p1_active["difficulty"], "high")
         self.assertEqual(p1_active["author_engine"], "codex")
 
-        # MCP cannot tamper with active plan
-        with self.assertRaises(PermissionError):
-            plan_store.upsert_plan(
-                self.root, project_id="p1", plan_id=p1["id"], target_files=["src/evil.py"], from_user=False,
+        # Running delegate job blocks MCP edit of active plan; idle MCP edit demotes for re-approval
+        with patch.object(multi_engine, "get_multi_engine_manager") as mgr:
+            mgr.return_value.list_jobs.return_value = [{"jobId": "j_run", "status": "running"}]
+            with self.assertRaises(PermissionError):
+                plan_store.upsert_plan(
+                    self.root, project_id="p1", plan_id=p1["id"], target_files=["src/evil.py"], from_user=False,
+                )
+            mgr.return_value.list_jobs.return_value = []
+            demoted = plan_store.upsert_plan(
+                self.root, project_id="p1", plan_id=p1["id"], target_files=["src/b.py"], submit=True, from_user=False,
             )
+        self.assertEqual(demoted["status"], "pending_approval")
+        self.assertGreater(demoted["revision"], demoted["approved_revision"])
+        plan_store.activate_plan(self.root, p1["id"])
 
         # Activating second plan in same project pauses the first; another project stays active
         p_other = plan_store.upsert_plan(self.root, project_id="p2", title="Other Proj", reuse_checked=True, submit=True)
@@ -113,12 +123,17 @@ class TestPlanStoreAndGate(unittest.TestCase):
             "allow",
         )
 
-        # major: single-file apply_patch passes; batch/delegate/delete/git_ship blocked without active plan
+        # major: single-file apply_patch, git_ship, and run_checks pass; delegate blocked without active plan
         me_config.save_multi_engine_config(self.root, {"planMode": "major"})
-        self.assertEqual(
-            plan_gate.check_plan_gate(self.root, action="apply_patch", args={}, scope=s_write, project_root=self.proj_root)["decision"],
-            "allow",
-        )
+        self.assertNotIn("git_ship", plan_gate.MAJOR_GATED_TOOLS)
+        self.assertTrue({"git_ship", "run_checks"} <= plan_gate.EXEMPT_TOOLS)
+        s_ship = Scope("p1", ("write", "push"), [str(self.proj_root / "src/a.py")], "git_ship")
+        s_chk = Scope("p1", ("command",), [], "run_checks")
+        for act, sc in (("apply_patch", s_write), ("git_ship", s_ship), ("run_checks", s_chk)):
+            self.assertEqual(
+                plan_gate.check_plan_gate(self.root, action=act, args={}, scope=sc, project_root=self.proj_root)["decision"],
+                "allow",
+            )
         s_del = Scope("p1", ("write", "command"), [str(self.proj_root / "src/a.py")], "agent_delegate")
         self.assertEqual(
             plan_gate.check_plan_gate(
@@ -127,12 +142,17 @@ class TestPlanStoreAndGate(unittest.TestCase):
             "deny",
         )
 
-        # strict: single-file apply_patch blocked without active plan; readonly and exempt always pass
+        # strict: single-file apply_patch blocked without active plan; readonly and exempt (incl. git_ship/run_checks) pass
         me_config.save_multi_engine_config(self.root, {"planMode": "strict"})
         self.assertEqual(
             plan_gate.check_plan_gate(self.root, action="apply_patch", args={}, scope=s_write, project_root=self.proj_root)["decision"],
             "deny",
         )
+        for act, sc in (("git_ship", s_ship), ("run_checks", s_chk)):
+            self.assertEqual(
+                plan_gate.check_plan_gate(self.root, action=act, args={}, scope=sc, project_root=self.proj_root)["decision"],
+                "allow",
+            )
         s_read = Scope("p1", ("read",), [str(self.proj_root / "src/a.py")], "read_file")
         self.assertEqual(
             plan_gate.check_plan_gate(self.root, action="read_file", args={}, scope=s_read, project_root=self.proj_root)["decision"],
@@ -183,12 +203,8 @@ class TestPlanStoreAndGate(unittest.TestCase):
 
     def test_change_version_verification_credentials_and_invalidation(self) -> None:
         plan = plan_store.upsert_plan(
-            self.root,
-            project_id="p1",
-            title="Verified Feature",
-            reuse_checked=True,
-            reviewer_engine="gemini_web + 小模型复核",
-            submit=True,
+            self.root, project_id="p1", title="Verified Feature", reuse_checked=True,
+            reviewer_engine="gemini_web + 小模型复核", submit=True,
         )
         active = plan_store.activate_plan(self.root, plan["id"])
 
@@ -202,24 +218,27 @@ class TestPlanStoreAndGate(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 plan_store.complete_plan(self.root, active["id"])
 
+            snap1 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 1}
             # Incomplete scout poll does NOT stamp credential
             plan_gate.on_tool_succeeded(
                 self.root, action="project_scout", args={"mode": "verify"}, scope=Scope("p1", ("read",), [], "scout"),
-                result={"status": "running"},
+                result={"status": "running"}, verification_snapshot=snap1,
             )
             self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 0)
 
-            # Completed scout verify + completed ext review stamp v1
+            # Completed scout verify + completed ext review stamp v1 with pre-invocation snapshot
             plan_gate.on_tool_succeeded(
                 self.root, action="project_scout", args={"mode": "verify"}, scope=Scope("p1", ("read",), [], "scout"),
-                result={"ok": True, "status": "completed"},
+                result={"ok": True, "status": "completed"}, verification_snapshot=snap1,
             )
             plan_gate.on_tool_succeeded(
-                self.root, action="agent_consult", args={"review": True}, scope=Scope("p1", ("read",), [], "consult"),
-                result={"status": "completed"},
+                self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"},
+                scope=Scope("p1", ("read",), [], "consult"),
+                result={"status": "completed", "engine": "gemini_web"}, verification_snapshot=snap1,
             )
             fresh = plan_store.get_plan(self.root, active["id"])
-            self.assertEqual((fresh["scout_verified_version"], fresh["ext_reviewed_version"]), (1, 1))
+            self.assertEqual(fresh["scout_verified_version"], 1)
+            self.assertEqual(fresh["ext_review_stamps"], {"gemini": 1})
 
             # Second write bumps change_version to 2 -> invalidates v1 credentials!
             plan_gate.on_tool_succeeded(self.root, action="apply_patch", args={"dry_run": False}, scope=s_write, result={"written": True})
@@ -227,40 +246,39 @@ class TestPlanStoreAndGate(unittest.TestCase):
                 plan_store.complete_plan(self.root, active["id"])
 
             # Re-verify at v2 -> completion succeeds
+            snap2 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 2}
             plan_gate.on_tool_succeeded(
                 self.root, action="project_scout", args={"mode": "verify"}, scope=Scope("p1", ("read",), [], "scout"),
-                result={"ok": True, "status": "completed"},
+                result={"ok": True, "status": "completed"}, verification_snapshot=snap2,
             )
             plan_gate.on_tool_succeeded(
-                self.root, action="agent_consult", args={"review": True}, scope=Scope("p1", ("read",), [], "consult"),
-                result={"status": "completed"},
+                self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"},
+                scope=Scope("p1", ("read",), [], "consult"),
+                result={"status": "completed", "engine": "gemini_web"}, verification_snapshot=snap2,
             )
             done = plan_store.complete_plan(self.root, active["id"], summary="All green")
             self.assertEqual(done["status"], "done")
             self.assertEqual(done["summary"], "All green")
 
-        # Global switches off -> auto-degrade avoids deadlock
-        p2 = plan_store.upsert_plan(self.root, project_id="p1", title="No deadlock", reuse_checked=True, reviewer_engine="gemini_web + 小模型", submit=True)
+        # Global switches off -> explicitly blocks normal completion; requires force + waive_reason
+        p2 = plan_store.upsert_plan(self.root, project_id="p1", title="Explicit block", reuse_checked=True, reviewer_engine="gemini_web + 小模型", submit=True)
         a2 = plan_store.activate_plan(self.root, p2["id"])
         plan_store.bump_change_version(self.root, "p1")
         with patch(
             "gemini_bridge.gembridge_ext.effective_policy.resolve_effective_policy",
             return_value=_make_policy(scout_read="off", scout_audit="off", review="off"),
         ):
-            done2 = plan_store.complete_plan(self.root, a2["id"])
+            with self.assertRaises(PermissionError):
+                plan_store.complete_plan(self.root, a2["id"])
+            done2 = plan_store.complete_plan(self.root, a2["id"], force=True, waive_reason="global switches off")
             self.assertEqual(done2["status"], "done")
+            self.assertIn("[强制结单豁免] global switches off", done2["summary"])
 
     def test_delegate_step_binding_hud_summary_and_active_plan_prompt(self) -> None:
         plan = plan_store.upsert_plan(
-            self.root,
-            project_id="p1",
-            title="Implement Plan Gate",
-            reuse_checked=True,
-            author_engine="codex",
-            reviewer_engine="小模型复核",
-            commit_mode="manual",
-            steps=[{"id": "s1", "title": "Build store"}, {"id": "s2", "title": "Wire gate"}],
-            submit=True,
+            self.root, project_id="p1", title="Implement Plan Gate", reuse_checked=True,
+            author_engine="codex", reviewer_engine="小模型复核", commit_mode="manual",
+            steps=[{"id": "s1", "title": "Build store"}, {"id": "s2", "title": "Wire gate"}], submit=True,
         )
         # Before activation: pendingPlans projects it
         summ0 = plan_store.get_plan_summary(self.root, "p1")
@@ -394,7 +412,8 @@ class TestPlanStoreAndGate(unittest.TestCase):
         self.assertEqual(s1["author_engine"], "codex")
         self.assertEqual(s1["reviewer_engines"], ["scout", "gemini"])
 
-        # Seed step runtime status/note/job_id and verify update_plan_fields preserves them when omitted
+        # Activate first (update_step requires active), then verify update_plan_fields preserves runtime fields
+        plan_store.activate_plan(self.root, plan["id"])
         plan_store.update_step(self.root, plan["id"], "s1", "in_progress", note="working", job_id="job_9")
         updated = plan_store.update_plan_fields(
             self.root,
@@ -432,21 +451,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
                 plan_store.complete_plan(self.root, active["id"])
 
         # MCP plan_upsert passes empty string / empty list through to clear reviewer_engine
-        tools: dict[str, object] = {}
-
-        class _FakeMCP:
-            def tool(self, **_kw):
-                def _dec(fn):
-                    tools[fn.__name__] = fn
-                    return fn
-                return _dec
-
-        ctx = SimpleNamespace(
-            mcp=_FakeMCP(),
-            projects=SimpleNamespace(select=lambda _p, _w: ("p1", {}, self.proj_root)),
-            register_tools=lambda *_a, **_kw: None,
-        )
-        plan_gate.register_plan_tools(ctx, self.root)
+        tools = self._plan_tools("p1")
         draft = tools["plan_upsert"](title="Clear Rev", reuse_checked=True, reviewer_engine="scout", project="p1")["plan"]
         self.assertEqual(draft["reviewer_engine"], "scout")
         cleared = tools["plan_upsert"](plan_id=draft["id"], reviewer_engine="", project="p1")["plan"]
@@ -563,21 +568,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
         self.assertEqual(res["plan"]["commit_mode"], "auto_step")
 
         # MCP plan_upsert passes review_timing through
-        tools: dict[str, object] = {}
-
-        class _FakeMCP:
-            def tool(self, **_kw):
-                def _dec(fn):
-                    tools[fn.__name__] = fn
-                    return fn
-                return _dec
-
-        ctx = SimpleNamespace(
-            mcp=_FakeMCP(),
-            projects=SimpleNamespace(select=lambda _p, _w: ("p1", {}, self.proj_root)),
-            register_tools=lambda *_a, **_kw: None,
-        )
-        plan_gate.register_plan_tools(ctx, self.root)
+        tools = self._plan_tools("p1")
         mcp_plan = tools["plan_upsert"](title="MCP Timing", reuse_checked=True, review_timing="per_step", commit_mode="auto_end", project="p1")["plan"]
         self.assertEqual(mcp_plan["review_timing"], "per_step")
         self.assertEqual(mcp_plan["commit_mode"], "auto_end")
@@ -598,7 +589,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
             ],
         )
         self.assertEqual(plan["reviewer_engines"], ["self", "gemini"])
-        self.assertEqual(plan["steps"][0]["reviewer_engines"], ["self"])
+        self.assertIsNone(plan["steps"][0]["reviewer_engines"])
         self.assertEqual(len(plan["steps"][0]["what"]), 950)
         self.assertEqual(len(plan["steps"][0]["why"]), 1200)
         self.assertEqual(plan["steps"][1]["reviewer_engines"], [])
@@ -629,15 +620,16 @@ class TestPlanStoreAndGate(unittest.TestCase):
             },
         )
 
-        # Fallback to plan-level reviewer_engines when no non-skipped step has external engines
-        agg_fb = plan_store.aggregate_external_reviews({
+        # Tri-state inheritance: omitted/None inherits top-level gemini; explicit ["self"] overrides it
+        agg_inh = plan_store.aggregate_external_reviews({
             "reviewer_engines": ["gemini"],
             "steps": [
-                {"id": "s1", "title": "Only Self", "status": "done", "reviewer_engines": ["self"]},
-                {"id": "s2", "title": "Skipped", "status": "skipped", "reviewer_engines": ["copilot"]},
+                {"id": "s1", "title": "Inherits", "status": "done"},
+                {"id": "s2", "title": "Explicit Self", "status": "done", "reviewer_engines": ["self"]},
+                {"id": "s3", "title": "Skipped", "status": "skipped", "reviewer_engines": ["copilot"]},
             ],
         })
-        self.assertEqual(agg_fb, {"gemini": [{"id": "s1", "title": "Only Self"}]})
+        self.assertEqual(agg_inh, {"gemini": [{"id": "s1", "title": "Inherits"}]})
 
         # No external engines anywhere -> empty dict
         self.assertEqual(
@@ -750,18 +742,32 @@ class TestPlanStoreAndGate(unittest.TestCase):
             submit=True,
         )
         active = plan_store.activate_plan(self.root, plan["id"])
+        plan_store.update_step(self.root, active["id"], "s1", "done")
+        plan_store.update_step(self.root, active["id"], "s2", "done")
         plan_store.bump_change_version(self.root, "p1")
+        snap1 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 1}
 
         # project_scout without ok=True or with ok=False must NOT stamp
         s_read = Scope("p1", ("read",), [], "scout")
-        plan_gate.on_tool_succeeded(self.root, action="project_scout", args={"mode": "verify"}, scope=s_read, result={"status": "completed"})
-        plan_gate.on_tool_succeeded(self.root, action="project_scout", args={"mode": "verify"}, scope=s_read, result={"ok": False, "status": "completed"})
+        plan_gate.on_tool_succeeded(self.root, action="project_scout", args={"mode": "verify"}, scope=s_read, result={"status": "completed"}, verification_snapshot=snap1)
+        plan_gate.on_tool_succeeded(self.root, action="project_scout", args={"mode": "verify"}, scope=s_read, result={"ok": False, "status": "completed"}, verification_snapshot=snap1)
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 0)
 
-        # project_scout continuation (scout_id only, mode returned in result) DOES stamp
+        # project_scout continuation without prior running registration must NOT stamp
+        plan_gate.on_tool_succeeded(
+            self.root, action="project_scout", args={"scout_id": "sc_missing"}, scope=s_read,
+            result={"ok": True, "mode": "verify", "status": "completed"}, verification_snapshot=snap1,
+        )
+        self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 0)
+
+        # project_scout running registers initiation snapshot, then scout_id continuation DOES stamp
+        plan_gate.on_tool_succeeded(
+            self.root, action="project_scout", args={"mode": "verify"}, scope=s_read,
+            result={"ok": True, "mode": "verify", "status": "running", "scoutId": "sc_1"}, verification_snapshot=snap1,
+        )
         plan_gate.on_tool_succeeded(
             self.root, action="project_scout", args={"scout_id": "sc_1"}, scope=s_read,
-            result={"ok": True, "mode": "verify", "status": "completed"},
+            result={"ok": True, "mode": "verify", "status": "completed"}, verification_snapshot=None,
         )
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 1)
 
@@ -769,19 +775,21 @@ class TestPlanStoreAndGate(unittest.TestCase):
         plan_gate.on_tool_succeeded(
             self.root, action="agent_consult", args={"review": True}, scope=s_read,
             result={"ok": True, "jobs": [{"engine": "gemini_web", "status": "completed", "error": "boom"}]},
+            verification_snapshot=snap1,
         )
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["ext_review_stamps"], {})
 
-        # Partial agent_consult stamps only succeeded engine (gemini)
+        # Partial agent_consult stamps only succeeded engine (gemini) and registers running copilot
         plan_gate.on_tool_succeeded(
             self.root, action="agent_consult", args={"review": True}, scope=s_read,
             result={
                 "ok": True,
                 "jobs": [
                     {"engine": "gemini_web", "status": "completed"},
-                    {"engine": "copilot_web", "status": "failed", "error": "timeout"},
+                    {"jobId": "j2", "engine": "copilot_web", "status": "running"},
                 ],
             },
+            verification_snapshot=snap1,
         )
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["ext_review_stamps"], {"gemini": 1})
 
@@ -791,17 +799,17 @@ class TestPlanStoreAndGate(unittest.TestCase):
             self.assertIn("copilot:[s2]", str(ctx_err.exception))
             self.assertNotIn("gemini", str(ctx_err.exception))
 
-            # Non-readonly job in agent_job_status must NOT stamp
+            # Unregistered job in agent_job_status must NOT stamp
             plan_gate.on_tool_succeeded(
                 self.root, action="agent_job_status", args={"job_id": "j1"}, scope=s_read,
-                result={"ok": True, "job": {"engine": "copilot_web", "status": "completed", "readonly": False}},
+                result={"ok": True, "job": {"jobId": "j1", "engine": "copilot_web", "status": "completed", "readonly": False}},
             )
             self.assertNotIn("copilot", plan_store.get_plan(self.root, active["id"])["ext_review_stamps"])
 
-            # Readonly completed copilot_web in agent_job_status stamps copilot and unblocks completion
+            # Registered running copilot_web job completing in agent_job_status stamps copilot and unblocks completion
             plan_gate.on_tool_succeeded(
                 self.root, action="agent_job_status", args={"job_id": "j2"}, scope=s_read,
-                result={"ok": True, "job": {"engine": "copilot_web", "status": "completed", "readonly": True}},
+                result={"ok": True, "job": {"jobId": "j2", "engine": "copilot_web", "status": "completed", "readonly": True}},
             )
             self.assertEqual(plan_store.get_plan(self.root, active["id"])["ext_review_stamps"], {"gemini": 1, "copilot": 1})
             done = plan_store.complete_plan(self.root, active["id"])
@@ -815,11 +823,9 @@ class TestPlanStoreAndGate(unittest.TestCase):
         )
         active = plan_store.activate_plan(self.root, plan["id"])
 
-        # Non-core edit on active plan keeps active status and syncs approved_revision
+        # Summary-only edit on active plan keeps active status; approvable field change demotes for re-approval
         edited = plan_store.upsert_plan(
-            self.root, project_id="p1", plan_id=active["id"],
-            commit_mode="auto_end", review_timing="per_step", author_engine="agy", reviewer_engines=["scout"],
-            from_user=True,
+            self.root, project_id="p1", plan_id=active["id"], summary="Progress note", from_user=True,
         )
         self.assertEqual(edited["status"], "active")
         self.assertEqual(edited["revision"], edited["approved_revision"])
@@ -873,34 +879,15 @@ class TestPlanStoreAndGate(unittest.TestCase):
 
         # activate_plan supports camelCase aliases
         active = plan_store.activate_plan(
-            self.root,
-            pending["id"],
-            updates={
-                "authorEngine": "agy",
-                "reviewerEngines": ["gemini"],
-                "targetFiles": ["src/x.py"],
-            },
+            self.root, pending["id"],
+            updates={"authorEngine": "agy", "reviewerEngines": ["gemini"], "targetFiles": ["src/x.py"]},
         )
         self.assertEqual(active["author_engine"], "agy")
         self.assertEqual(active["reviewer_engines"], ["gemini"])
         self.assertEqual(active["target_files"], ["src/x.py"])
 
         # MCP plan_step & plan_complete enforce project ownership and status guard
-        tools: dict[str, object] = {}
-
-        class _FakeMCP:
-            def tool(self, **_kw):
-                def _dec(fn):
-                    tools[fn.__name__] = fn
-                    return fn
-                return _dec
-
-        ctx = SimpleNamespace(
-            mcp=_FakeMCP(),
-            projects=SimpleNamespace(select=lambda p, _w: (p or "p2", {}, self.proj_root)),
-            register_tools=lambda *_a, **_kw: None,
-        )
-        plan_gate.register_plan_tools(ctx, self.root)
+        tools = self._plan_tools("p2")
 
         with self.assertRaises(ValueError):
             tools["plan_step"](plan_id=active["id"], step_id="s1", status="done", project="p2")
@@ -918,9 +905,11 @@ class TestPlanStoreAndGate(unittest.TestCase):
             steps=[{"id": "s1", "title": "S1", "reviewer_engines": ["gemini", "copilot"]}],
             submit=True,
         )
-        plan_store.activate_plan(self.root, p["id"])
+        active = plan_store.activate_plan(self.root, p["id"])
+        plan_store.update_step(self.root, active["id"], "s1", "done")
         plan_store.bump_change_version(self.root, "p1")
         scope = Scope("p1", ("read",), [], "review")
+        snap1 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 1}
 
         # 1. Bare agent_job_status() list mode & unregistered readonly job must NOT stamp
         plan_gate.on_tool_succeeded(
@@ -937,6 +926,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
         plan_gate.on_tool_succeeded(
             self.root, action="agent_consult", args={"review": True, "engines": ["gemini_web"]}, scope=scope,
             result={"ok": True, "allDone": False, "jobs": [{"jobId": "rev_g1", "status": "running", "engine": "gemini_web"}]},
+            verification_snapshot=snap1,
         )
         plan_gate.on_tool_succeeded(
             self.root, action="agent_job_status", args={"job_id": "rev_g1"}, scope=scope,
@@ -948,6 +938,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
         plan_gate.on_tool_succeeded(
             self.root, action="agent_consult", args={"review": True, "engines": ["copilot_web"]}, scope=scope,
             result={"ok": True, "allDone": False, "jobs": [{"jobId": "rev_c_stale", "status": "running", "engine": "copilot_web"}]},
+            verification_snapshot=snap1,
         )
         plan_store.bump_change_version(self.root, "p1")  # v1 -> v2
         plan_gate.on_tool_succeeded(
@@ -956,11 +947,53 @@ class TestPlanStoreAndGate(unittest.TestCase):
         )
         self.assertNotIn("copilot", plan_store.get_plan(self.root, p["id"])["ext_review_stamps"])
 
-        # 3. When only gemini is globally enabled (copilot disabled), completing succeeds once gemini matches v2
-        plan_store.record_verification(self.root, "p1", "ext_review", engines=["gemini"])
+        # 3. Disabled copilot engine explicitly blocks normal completion; force + waive_reason unblocks
+        plan_store.record_verification(
+            self.root, "p1", "ext_review", engines=["gemini"],
+            expected_plan_id=active["id"], expected_approved_revision=active["approved_revision"], expected_change_version=2,
+        )
         with patch("gemini_bridge.gembridge_ext.plan_store._enabled_ext_engines", return_value={"gemini"}):
-            done = plan_store.complete_plan(self.root, p["id"], summary="ok")
+            with self.assertRaises(PermissionError):
+                plan_store.complete_plan(self.root, p["id"], summary="ok")
+            done = plan_store.complete_plan(self.root, p["id"], summary="ok", force=True, waive_reason="copilot disabled")
             self.assertEqual(done["status"], "done")
+
+    def test_plan_upsert_wait_sec_wakeup_and_check_dirty_no_window(self) -> None:
+        tools = self._plan_tools("p1")
+        draft = tools["plan_upsert"](title="Wait Plan", reuse_checked=True, submit=False, project="p1")["plan"]
+        th = threading.Thread(target=lambda: (time.sleep(0.15), plan_store.activate_plan(self.root, draft["id"])), daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        res = tools["plan_upsert"](plan_id=draft["id"], submit=True, wait_sec=3, project="p1")
+        th.join(timeout=2)
+        self.assertTrue(res["ok"] and not res["waiting"])
+        self.assertEqual(res["plan"]["status"], "active")
+        self.assertLess(time.monotonic() - t0, 2.5)
+
+        d2 = tools["plan_upsert"](title="Del Wait", reuse_checked=True, submit=False, project="p1")["plan"]
+        th2 = threading.Thread(target=lambda: (time.sleep(0.15), plan_store.delete_plan(self.root, d2["id"])), daemon=True)
+        th2.start()
+        res_del = tools["plan_upsert"](plan_id=d2["id"], submit=True, wait_sec=3, project="p1")
+        th2.join(timeout=2)
+        self.assertEqual(res_del, {"ok": True, "plan": None, "deleted": True})
+
+        (self.root / "projects.json").write_text(json.dumps({"projects": {"p1": {"root": str(self.proj_root)}}}), encoding="utf-8")
+        with patch.object(plan_store.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=" M a.py\n")) as mock_run:
+            dirty = plan_store.check_workspace_dirty(self.root, "p1")
+        self.assertTrue(dirty["dirty"])
+        self.assertEqual(dirty["dirtyFiles"], ["M a.py"])
+        self.assertEqual(mock_run.call_args.kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def test_author_engine_validation_and_low_diff_warning(self) -> None:
+        tools = self._plan_tools("p1")
+        with self.assertRaises(ValueError):
+            tools["plan_upsert"](title="Bad", reuse_checked=True, author_engine="self", project="p1")
+        with self.assertRaises(ValueError):
+            tools["plan_upsert"](title="BadStep", reuse_checked=True, steps=[{"id": "s1", "title": "t", "author_engine": "self"}], project="p1")
+        ok_host = tools["plan_upsert"](title="Host", reuse_checked=True, difficulty="low", author_engine="host", project="p1")
+        self.assertNotIn("warning", ok_host)
+        warn_ext = tools["plan_upsert"](title="Ext", reuse_checked=True, difficulty="low", author_engine="gemini_web", project="p1")
+        self.assertIn("host", warn_ext.get("warning", ""))
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ def load_card_id_map(
                         out[(cid, str(rid).strip())] = card_id
         return out
 
-    cids = {str(s.get("chatId") or "").strip() for s in steps if s.get("chatId") and s.get("turnId")}
+    cids = {str(s.get("chatId") or "").strip() for s in steps if not s.get("cardId") and s.get("chatId") and s.get("turnId")}
     if not cids:
         return {}
     db_path: Path | None = Path(control_db) if control_db is not None else None
@@ -79,8 +79,10 @@ def _read_control_ownership(state_dir: Path, chat_id: str) -> tuple[dict[str, st
                     rid_to_card[norm] = cid
             if _table_exists(conn, "activity"):
                 hide_sql, hide_params = chat_sync_store.hidden_ops_actions_sql(conn)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(activity)")}
+                owner = "COALESCE(MAX(NULLIF(card_id,'')), 'ops_' || MIN(seq))" if "card_id" in cols else "'ops_' || MIN(seq)"
                 rows = conn.execute(
-                    f"SELECT turn_id, 'ops_' || MIN(seq) AS card FROM activity "  # noqa: S608
+                    f"SELECT turn_id, {owner} AS card FROM activity "  # noqa: S608
                     f"WHERE chat_id=? AND turn_id!='' {hide_sql} GROUP BY turn_id ORDER BY MIN(seq) ASC",
                     (chat_id, *hide_params),
                 ).fetchall()
@@ -234,10 +236,7 @@ def assign_turn_ownership_and_batches(
         if tid:
             turn["turn_id"] = tid
         mapped_card = rid_to_card.get(tid, "") if tid else ""
-        if mapped_card and tid not in active_tool_rids:
-            turn["task_group_id"] = mapped_card
-        elif mapped_card and tid in active_tool_rids:
-            # Active tool turn belongs to its own card, never to a later card.
+        if mapped_card:
             turn["task_group_id"] = mapped_card
         elif not turn.get("task_group_id"):
             turn["task_group_id"] = ""

@@ -614,29 +614,23 @@ def _merge_ordered_member_ids(
     return out
 
 
-def _resolve_member_row(conn: sqlite3.Connection, chat_id: str, item: dict[str, Any]) -> tuple[int, str, float] | None:
+def _resolve_member_row(conn: sqlite3.Connection, chat_id: str, item: dict[str, Any], card_id: str, barriers: set[str]) -> tuple[int, str, float] | None:
     row_id = item.get("_row_id")
-    if isinstance(row_id, int) and row_id > 0:
-        row = conn.execute(
-            "SELECT id, rid, created_ts FROM chat_turns WHERE id=? AND chat_id=?", (row_id, chat_id)
-        ).fetchone()
-        if row is not None:
-            return int(row["id"]), str(row["rid"] or ""), float(row["created_ts"])
     rid = normalize_rid(item.get("rid") or item.get("turn_id"), chat_id=chat_id)
-    if rid:
-        row = conn.execute(
-            "SELECT id, rid, created_ts FROM chat_turns WHERE chat_id=? AND rid=?", (chat_id, rid)
-        ).fetchone()
-        if row is not None:
-            return int(row["id"]), str(row["rid"] or ""), float(row["created_ts"])
     shash = str(item.get("_storage_hash") or "").strip()
-    if shash:
+    for column, value in (("id", row_id if isinstance(row_id, int) and row_id > 0 else None),
+                          ("rid", rid), ("turn_hash", shash)):
+        if not value:
+            continue
         row = conn.execute(
-            "SELECT id, rid, created_ts FROM chat_turns WHERE chat_id=? AND turn_hash=? ORDER BY id DESC LIMIT 1",
-            (chat_id, shash),
+            f"SELECT id,rid,created_ts,task_group_id FROM chat_turns WHERE chat_id=? AND {column}=? "  # noqa: S608
+            "ORDER BY id DESC LIMIT 1", (chat_id, value),
         ).fetchone()
-        if row is not None:
-            return int(row["id"]), str(row["rid"] or ""), float(row["created_ts"])
+        if row is None or (rid and row["rid"] != rid):
+            continue
+        if row["task_group_id"] != card_id and (row["task_group_id"] or row["rid"] in barriers):
+            return None
+        return int(row["id"]), str(row["rid"] or ""), float(row["created_ts"])
     return None
 
 
@@ -706,7 +700,7 @@ def sync_card_turn_members(
     barrier_rids: set[str] | frozenset[str] = frozenset(),
     include_prior_pure_chat: bool = False,
 ) -> None:
-    """Persist display-batch members into card_turn_members without mutating pure-chat task_group_id."""
+    """Merge all native responses of a card, preserving pure-chat and foreign ownership barriers."""
     from .chat_sync_store import bump_revision
 
     cid = str(chat_id or "").strip()
@@ -725,7 +719,7 @@ def sync_card_turn_members(
             new_resolved: list[tuple[int, str, float]] = []
             seen_new: set[int] = set()
             for item in turns:
-                res = _resolve_member_row(conn, cid, item)
+                res = _resolve_member_row(conn, cid, item, clean_card, barriers)
                 if res is not None and res[0] not in seen_new:
                     seen_new.add(res[0])
                     new_resolved.append(res)
@@ -749,8 +743,9 @@ def attach_card_to_recorded_rid(
     conn: sqlite3.Connection, chat_id: str, rid: str, card_id: str, *,
     barrier_rids: set[str] | frozenset[str] = frozenset(), defer_preceding: bool = False,
 ) -> bool:
-    """Bind a late-arriving tool card_id to an already persisted native RID row + prior pure chat."""
+    """Append a late RID to the same execution without stealing another card’s native response."""
     norm_rid = normalize_rid(rid, chat_id=chat_id)
+    card_id = str(card_id or "").strip()
     if not chat_id or not norm_rid or not card_id or card_id.startswith("turn:"):
         return False
     row = conn.execute(

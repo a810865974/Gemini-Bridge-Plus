@@ -21,7 +21,7 @@ from .command_policy import command_allow_options, command_prefix, valid_prefixe
 from .control_store_usage import (
     compact_sub_steps_json, fetch_rows_by_job_ids, is_stale_gemini_web_row, usage_row_to_dict,
 )
-from .gembridge_ext import plan_store, turn_binding
+from .gembridge_ext import gemini_client_state, plan_store, turn_binding
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 from .settings import read_json
@@ -195,7 +195,7 @@ _SCHEMA_BASE_DDL = """
         seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
         action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
         job_id TEXT, chat_id TEXT, chat_title TEXT, turn_id TEXT,
-        turn_prompt TEXT, call_id TEXT, started REAL);
+        turn_prompt TEXT, call_id TEXT, started REAL, card_id TEXT);
     CREATE INDEX IF NOT EXISTS idx_activity_chat_seq ON activity(chat_id, seq DESC);
     CREATE INDEX IF NOT EXISTS idx_activity_turn_id ON activity(turn_id);
     CREATE INDEX IF NOT EXISTS idx_activity_aid ON activity(aid) WHERE aid IS NOT NULL;
@@ -204,7 +204,7 @@ _SCHEMA_BASE_DDL = """
         instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
         action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
         connection_id TEXT, job_id TEXT, observed_chat_id TEXT,
-        chat_title TEXT, turn_id TEXT, turn_prompt TEXT,
+        chat_title TEXT, turn_id TEXT, turn_prompt TEXT, card_id TEXT,
         PRIMARY KEY(instance,id));
     CREATE TABLE IF NOT EXISTS local_job_controls(
         instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
@@ -432,6 +432,13 @@ class Store(NoteRouting):
                 db.execute("PRAGMA journal_size_limit=67108864")
                 cur_user_ver = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
                 db.executescript(_SCHEMA_BASE_DDL)
+                for table in ("active_tool_calls", "activity"):
+                    if "card_id" not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN card_id TEXT")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_activity_card ON activity(card_id, seq)")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_activity_owner_start ON activity"
+                           "(chat_id, COALESCE(started,created) DESC, seq DESC) WHERE card_id IS NOT NULL")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_activity_job ON activity(job_id) WHERE job_id IS NOT NULL")
                 turn_binding.ensure_tables(db)
                 plan_store.ensure_tables(db)
                 db.commit()
@@ -518,12 +525,16 @@ class Store(NoteRouting):
             db, instance=instance, draft_path=draft_path, target_chat_id=chat_id,
         )
         db.execute(
-            """UPDATE active_tool_calls SET chat_title=NULL, turn_id=NULL, turn_prompt=NULL
+            """UPDATE active_tool_calls SET chat_title=NULL, turn_id=NULL, turn_prompt=NULL, card_id=NULL
                WHERE instance=? AND chat_path=? AND observed_chat_id IS NOT NULL AND observed_chat_id<>?""",
             (instance, draft_path, chat_id),
         )
         db.execute("UPDATE active_tool_calls SET chat_path=?, observed_chat_id=NULL WHERE instance=? AND chat_path=?",
                    (path, instance, draft_path))
+        if db.execute("SELECT 1 FROM active_tool_calls WHERE instance=? AND chat_path=? AND card_id IS NULL LIMIT 1",
+                      (instance, path)).fetchone():
+            db.execute("UPDATE active_tool_calls SET card_id=? WHERE instance=? AND chat_path=? AND card_id IS NULL",
+                       (gemini_client_state.execution_card(chat_id), instance, path))
         db.execute("UPDATE last_tool_calls SET chat_path=? WHERE instance=? AND chat_path=?",
                    (path, instance, draft_path))
 
@@ -1030,26 +1041,37 @@ class Store(NoteRouting):
         turn_id=None,
         turn_prompt=None,
         call_id=None,
-        call=None,
+        call=None, card_id=None,
     ):
+        if call is None and call_id:
+            call = db.execute("SELECT * FROM active_tool_calls WHERE id=? LIMIT 1", (call_id,)).fetchone()
         if call is not None:
             chat_id, chat_title, turn_id, turn_prompt = Store._call_context(call)
-        elif call_id and not (chat_id and turn_id):
-            row = db.execute("SELECT * FROM active_tool_calls WHERE id=? LIMIT 1", (call_id,)).fetchone()
-            if row is not None:
-                c_chat, c_title, c_turn, c_prompt = Store._call_context(row)
-                chat_id, chat_title = chat_id or c_chat, chat_title or c_title
-                turn_id = turn_id if turn_id is not None else c_turn
-                turn_prompt = turn_prompt or c_prompt
+            card_id = (call["card_id"] if "card_id" in call.keys() else None) or card_id
+            call_id = call_id or call["id"]
+        elif not card_id and (call_id or aid):
+            anchor = db.execute(
+                "SELECT chat_id,card_id,turn_id,turn_prompt FROM activity WHERE "
+                "((call_id=? AND ? IS NOT NULL) OR (aid=? AND ? IS NOT NULL)) AND card_id IS NOT NULL "
+                "ORDER BY seq DESC LIMIT 1", (call_id, call_id, aid, aid),
+            ).fetchone()
+            if anchor and (not chat_id or chat_id == anchor["chat_id"]):
+                chat_id = chat_id or anchor["chat_id"]
+                card_id = anchor["card_id"] or card_id
+                turn_id = turn_id or anchor["turn_id"]
+                turn_prompt = turn_prompt or anchor["turn_prompt"]
+        if not card_id and chat_id:
+            mapped = turn_binding.get_card_mapping(db, chat_id, turn_id) if turn_id else None
+            card_id = gemini_client_state.execution_card(chat_id, turn_id or "", preferred=mapped["card_id"] if mapped else "")
         cur = db.execute(
             """INSERT INTO activity(aid,cid,project,action,status,created,summary,log,
-               chat_id,chat_title,turn_id,turn_prompt,call_id,started,job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               chat_id,chat_title,turn_id,turn_prompt,call_id,started,job_id,card_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title,
              turn_id, turn_prompt, call_id, call["started"] if call is not None else None,
-             call["job_id"] if call is not None and "job_id" in call.keys() else None),
+             call["job_id"] if call is not None and "job_id" in call.keys() else None, card_id),
         )
         if chat_id and turn_id and cur.lastrowid:
-            turn_binding.on_activity_inserted(db, chat_id=chat_id, turn_id=turn_id, action=action, seq=cur.lastrowid)
+            turn_binding.on_activity_inserted(db, chat_id=chat_id, turn_id=turn_id, action=action, seq=cur.lastrowid, card_id=card_id)
 
     @staticmethod
     def _approval_chat_id(db, *, session_token=None, snapshot=None) -> str | None:
@@ -1373,6 +1395,7 @@ class Store(NoteRouting):
         chat, title, turn, prompt = Store._call_context(row)
         return {key: value for key, value in (
             ("chatId", chat if row["observed_chat_id"] else None),
+            ("cardId", row["card_id"] if "card_id" in row.keys() else None),
             ("chatTitle", title), ("turnId", turn), ("turnPrompt", prompt),
         ) if value}
 
@@ -1380,18 +1403,23 @@ class Store(NoteRouting):
     def start_tool_call(
         self, db, instance, project, action, summary=None, *,
         chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
-        connection_id=None, job_id=None,
+        connection_id=None, job_id=None, card_id=None,
     ):
-        chat_path, chat_title, turn_id, turn_prompt, observed, pending_meta = turn_binding.resolve_tool_start(
+        if job_id and not card_id:
+            origin = turn_binding.job_origin(db, job_id, chat_path)
+            if origin:
+                chat_path, chat_title, turn_id, turn_prompt, card_id = origin
+        chat_path, chat_title, turn_id, turn_prompt, observed, pending_meta, card_id = turn_binding.resolve_tool_start(
+            conn=db, card_id=card_id or "",
             chat_path=chat_path, chat_title=chat_title, turn_id=turn_id, turn_prompt=turn_prompt,
         )
         call_id = uuid.uuid4().hex
         db.execute(
             """INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,
-               chat_title,turn_id,turn_prompt,connection_id,job_id,observed_chat_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               chat_title,turn_id,turn_prompt,connection_id,job_id,observed_chat_id,card_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (instance, call_id, project, action, time.time(), summary, chat_path, chat_title,
-             turn_id, turn_prompt, connection_id, job_id, observed),
+             turn_id, turn_prompt, connection_id, job_id, observed, card_id or None),
         )
         if pending_meta and not turn_id:
             turn_binding.record_pending_call(db, call_id=call_id, store=self, **pending_meta)
@@ -1650,6 +1678,7 @@ class Store(NoteRouting):
             **({"startedAt": stamp(r["started"])} if r["started"] is not None else {}),
             **({"chatId": r["chat_id"]} if "chat_id" in keys and r["chat_id"] else {}),
             **({"chatTitle": r["chat_title"]} if "chat_title" in keys and r["chat_title"] else {}),
+            **({"cardId": r["card_id"]} if "card_id" in keys and r["card_id"] else {}),
             **({"turnId": r["turn_id"]} if "turn_id" in keys and r["turn_id"] else {}),
             **({"turnPrompt": r["turn_prompt"]} if "turn_prompt" in keys and r["turn_prompt"] else {}),
         }
@@ -1663,7 +1692,7 @@ class Store(NoteRouting):
             "CASE WHEN a.action IN "
             "('git_exec','git_ship','ctl_report','agent_consult','agent_delegate','agent_job_status','agent_job_cancel') "
             "THEN substr(coalesce(a.log,''), 1, 256) ELSE '' END AS log,"
-            "a.job_id,a.chat_id,a.chat_title,a.turn_id,a.turn_prompt,a.call_id,a.started,c.label"
+            "a.job_id,a.chat_id,a.chat_title,a.card_id,a.turn_id,a.turn_prompt,a.call_id,a.started,c.label"
         )
 
     def activity(self, cursor, limit=30, *, snapshot=None, include_log: bool = True):
@@ -1735,11 +1764,16 @@ class Store(NoteRouting):
                 resolved_turn = str(anchor["turn_id"]).strip()
 
         by_seq: dict[int, Any] = {}
-        if resolved_turn:
+        owner = snapshot.execute("SELECT card_id FROM activity WHERE seq=?", (seq,)).fetchone() if seq else None
+        card = owner[0] if owner else None
+        if not card and resolved_turn and chat_id:
+            card = (turn_binding.get_card_mapping(snapshot, chat_id, resolved_turn) or {}).get("card_id")
+        if resolved_turn or card:
             t_rows = snapshot.execute(
                 f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                "WHERE a.turn_id=? ORDER BY a.seq DESC LIMIT 250",
-                (resolved_turn,),
+                "WHERE (a.card_id=? OR (a.turn_id=? AND (? IS NULL OR a.card_id IS NULL))) "
+                "AND (? IS NULL OR a.chat_id=?) ORDER BY a.seq DESC LIMIT 250",
+                (card, resolved_turn or None, card, chat_id or None, chat_id or None),
             ).fetchall()
             for r in t_rows:
                 by_seq[int(r["seq"])] = r
@@ -1888,10 +1922,11 @@ class Store(NoteRouting):
                     if str(item.get("action") or "") in hidden:
                         continue
                     tid = str(item.get("turnId") or "")
-                    if tid and tid in arch_cards:
+                    owner = item.get("cardId")
+                    if (tid and tid in arch_cards) or (owner and owner in arch_cards):
                         continue
-                    if tid:
-                        seen_turns.add(tid)
+                    if owner or tid:
+                        seen_turns.add(owner or tid)
                     else:
                         seen_turns.add(f"unassigned:{int(r['seq'])}")
                 cursor_seq = int(batch[-1]["seq"])
@@ -1930,7 +1965,7 @@ class Store(NoteRouting):
         cols = self._activity_select_cols(include_log)
         cap = max(1, min(10000, int(limit or 5000)))
         by_seq: dict[int, Any] = {}
-        for col, vals in (("chat_id", chats), ("turn_id", cards)):
+        for col, vals in (("chat_id", chats), ("turn_id", cards), ("card_id", cards)):
             for i in range(0, len(vals), 400):
                 chunk = vals[i:i + 400]
                 marks = ",".join("?" for _ in chunk)

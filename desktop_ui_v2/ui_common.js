@@ -285,7 +285,10 @@
     }
   }
 
+  const CHEVRON_SVG = '<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>';
+
   const GBUiCommon = {
+    CHEVRON_SVG,
     api,
     dispatch,
     esc,

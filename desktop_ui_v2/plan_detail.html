@@ -261,14 +261,20 @@
     }
     .pd-files-summary::-webkit-details-marker { display: none; }
     .pd-files-summary::before {
-      content: "▸";
-      font-size: 11px;
-      color: var(--muted);
+      content: "";
+      width: var(--gb-chevron-size, 12px);
+      height: var(--gb-chevron-size, 12px);
+      flex-shrink: 0;
       display: inline-block;
-      transition: transform 140ms ease;
+      color: var(--gb-chevron-color, var(--muted));
+      background-color: currentColor;
+      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 1.8 L10 6 L3 10.2 Z' fill='black'/%3E%3C/svg%3E") center / contain no-repeat;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 1.8 L10 6 L3 10.2 Z' fill='black'/%3E%3C/svg%3E") center / contain no-repeat;
+      transition: var(--gb-chevron-transition, transform 0.16s ease);
     }
     .pd-files-details[open] > .pd-files-summary::before {
       transform: rotate(90deg);
+      color: var(--text);
     }
     .pd-files-body {
       padding: 0 12px 10px;
@@ -391,6 +397,21 @@
       opacity: 0.58;
       cursor: default;
     }
+    .pd-rev-chip.is-inherited {
+      background: color-mix(in srgb, var(--accent) 8%, var(--card-bg));
+      border-style: dashed;
+      border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+      color: var(--text);
+    }
+    .pd-rev-summary {
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-2);
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--subtle-bg);
+      border: 1px solid var(--border);
+    }
     .pd-muted-hint {
       font-size: 11.5px;
       color: var(--muted);
@@ -452,7 +473,8 @@
       gap: 8px;
       padding: 12px 14px;
       border-radius: var(--radius-md);
-      background: var(--subtle-bg);
+      border: 1px solid var(--border);
+      background: var(--card-bg);
     }
     .pd-bullet-list {
       margin: 0;
@@ -466,6 +488,24 @@
     }
     .pd-bullet-list li {
       overflow-wrap: anywhere;
+    }
+    .pd-file-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      margin: 0 2px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--subtle-bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.45;
+      vertical-align: baseline;
+    }
+    .pd-file-pill:hover {
+      border-color: var(--border-strong);
     }
     .pd-stage-cfg-row {
       display: flex;
@@ -557,6 +597,7 @@
     }
     .pd-modal-title { font-size: 14.5px; font-weight: 650; color: var(--text); }
     .pd-modal-body { font-size: 13px; line-height: 1.55; color: var(--text-2); white-space: pre-wrap; }
+    .pd-modal-input { width: 100%; resize: vertical; font-size: 12.5px; padding: 7px 9px; }
     .pd-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
   </style>
 </head>
@@ -589,6 +630,7 @@
     <div class="pd-modal-card">
       <div class="pd-modal-title" id="pd-modal-title"></div>
       <div class="pd-modal-body" id="pd-modal-body"></div>
+      <textarea class="input pd-modal-input hidden" id="pd-modal-input" rows="3" maxlength="500" placeholder="请输入豁免原因（必填）"></textarea>
       <div class="pd-modal-actions">
         <button type="button" class="btn btn-secondary btn-sm" id="pd-modal-cancel">取消</button>
         <button type="button" class="btn btn-primary btn-sm" id="pd-modal-ok">确认</button>
@@ -598,6 +640,7 @@
 
   <div class="toast-wrap" id="toast-wrap"></div>
   <script src="ui_common.js"></script>
+  <script src="plan_common.js"></script>
   <script src="plan_detail.js"></script>
 </body>
 </html>

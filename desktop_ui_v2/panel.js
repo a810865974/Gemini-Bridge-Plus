@@ -46,7 +46,7 @@ const { api, esc, fmtFullTime: formatLocalTime } = window.GBUiCommon;
 const dispatch = (op, extra = {}) => window.GBUiCommon.dispatch(op, extra, "Desktop bridge API unavailable");
 const toast = (msg, isError = false) => window.GBUiCommon.toast(msg, isError, 3200);
 
-const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
+const GB_CHEVRON_SVG = window.GBUiCommon?.CHEVRON_SVG || '<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>';
 
 let _viewSwitchSeq = 0;
 let _viewController = new AbortController();

@@ -382,8 +382,7 @@ for (const {el: root, skipMd} of roots) {
                     if (!matched) matched = cand;
                     break;
                 }
-                const btnWords = cBtns.map(btnText).filter(Boolean).join(' ');
-                if (text.length > btnWords.length + 12) break;
+                if (text.length > 600) break;
             }
             if (cur === root) break;
             cur = parentAcrossShadow(cur);

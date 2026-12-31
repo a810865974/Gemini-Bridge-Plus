@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -21,13 +22,14 @@ EXEMPT_TOOLS = frozenset({
     "ctl_report",
     "workspace_memory_update",
     "checkpoints_restore",
+    "git_ship",
+    "run_checks",
 })
 MAJOR_GATED_TOOLS = frozenset({
     "agent_delegate",
     "patch_project_files",
     "write_project_files",
     "delete_file",
-    "git_ship",
 })
 WRITE_PERMISSIONS = frozenset({"write", "delete", "push", "command"})
 
@@ -191,17 +193,77 @@ _EXT_ENGINE_MAP = {
     "copilot": "copilot",
 }
 
+# job_id -> (project_id, plan_id, approved_revision, change_version, engine)
+_PENDING_REVIEW_JOBS: dict[str, tuple[str, str, int, int, str]] = {}
+# scout_id -> (project_id, plan_id, approved_revision, change_version)
+_PENDING_SCOUT_JOBS: dict[str, tuple[str, str, int, int]] = {}
 
-_PENDING_REVIEW_JOBS: dict[str, tuple[str, str, int, str]] = {}
 
-
-def _remember_review_job(job_id: str, project_id: str, plan_id: str, change_version: int, engine: str) -> None:
+def _remember_review_job(
+    job_id: str, project_id: str, plan_id: str, approved_revision: int, change_version: int, engine: str,
+) -> None:
     jid = str(job_id or "").strip()
     if not jid or not plan_id:
         return
     if len(_PENDING_REVIEW_JOBS) >= 128:
         _PENDING_REVIEW_JOBS.pop(next(iter(_PENDING_REVIEW_JOBS)), None)
-    _PENDING_REVIEW_JOBS[jid] = (project_id, plan_id, int(change_version), engine)
+    _PENDING_REVIEW_JOBS[jid] = (project_id, plan_id, int(approved_revision), int(change_version), engine)
+
+
+def _remember_scout_job(
+    scout_id: str, project_id: str, plan_id: str, approved_revision: int, change_version: int,
+) -> None:
+    sid = str(scout_id or "").strip()
+    if not sid or not plan_id:
+        return
+    if len(_PENDING_SCOUT_JOBS) >= 128:
+        _PENDING_SCOUT_JOBS.pop(next(iter(_PENDING_SCOUT_JOBS)), None)
+    _PENDING_SCOUT_JOBS[sid] = (project_id, plan_id, int(approved_revision), int(change_version))
+
+
+def capture_verification_snapshot(
+    state_dir: Path | str | None,
+    *,
+    action: str,
+    args: dict[str, Any] | None,
+    scope: Any,
+) -> dict[str, Any] | None:
+    """Capture active plan (plan_id, approved_revision, change_version) BEFORE verification tool execution."""
+    if state_dir is None:
+        return None
+    req_args = args if isinstance(args, dict) else {}
+    if action == "project_scout":
+        if str(req_args.get("scout_id") or "").strip():
+            return None
+        mode_val = str(req_args.get("mode") or "").strip().lower()
+        if mode_val != "verify":
+            return None
+    elif action == "agent_consult":
+        if not bool(req_args.get("review")):
+            return None
+    else:
+        return None
+
+    project_id = str(getattr(scope, "project", "") or "").strip()
+    if not project_id:
+        return None
+    active = plan_store.get_active_plan(state_dir, project_id)
+    if active is None or active.get("archived_at") is not None:
+        return None
+    return {
+        "plan_id": str(active["id"]),
+        "approved_revision": int(active["approved_revision"]),
+        "change_version": int(active["change_version"]),
+    }
+
+
+def _unpack_snapshot(snapshot: dict[str, Any] | None) -> tuple[str, int, int] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    pid = str(snapshot.get("plan_id") or "").strip()
+    if not pid or snapshot.get("approved_revision") is None or snapshot.get("change_version") is None:
+        return None
+    return pid, int(snapshot["approved_revision"]), int(snapshot["change_version"])
 
 
 def on_tool_succeeded(
@@ -211,6 +273,7 @@ def on_tool_succeeded(
     args: dict[str, Any] | None,
     scope: Any,
     result: Any,
+    verification_snapshot: dict[str, Any] | None = None,
 ) -> None:
     """Track write change_version and verification credentials on successful tool execution."""
     if state_dir is None:
@@ -224,35 +287,60 @@ def on_tool_succeeded(
         data = result
 
     if action == "project_scout":
-        if isinstance(data, dict):
+        snap = _unpack_snapshot(verification_snapshot)
+        if isinstance(data, dict) and data.get("ok") is True:
             mode_val = str(data.get("mode") or req_args.get("mode") or "").strip().lower()
-            if mode_val == "verify" and data.get("ok") is True and str(data.get("status") or "").strip().lower() == "completed":
-                plan_store.record_verification(state_dir, project_id, "scout_verify")
+            st = str(data.get("status") or "").strip().lower()
+            poll_sid = str(req_args.get("scout_id") or "").strip()
+            if st == "running" and not poll_sid and mode_val == "verify" and snap is not None:
+                _remember_scout_job(str(data.get("scoutId") or ""), project_id, snap[0], snap[1], snap[2])
+            elif st == "completed" and mode_val == "verify":
+                use_snap: tuple[str, int, int] | None = None
+                if poll_sid:
+                    rec = _PENDING_SCOUT_JOBS.pop(poll_sid, None)
+                    if rec is not None and rec[0] == project_id:
+                        use_snap = (rec[1], rec[2], rec[3])
+                else:
+                    use_snap = snap
+                if use_snap is not None:
+                    plan_store.record_verification(
+                        state_dir,
+                        project_id,
+                        "scout_verify",
+                        expected_plan_id=use_snap[0],
+                        expected_approved_revision=use_snap[1],
+                        expected_change_version=use_snap[2],
+                    )
         return
 
     if action == "agent_consult":
-        if bool(req_args.get("review")) and isinstance(data, dict) and data.get("ok") is not False:
+        snap = _unpack_snapshot(verification_snapshot)
+        if snap is not None and bool(req_args.get("review")) and isinstance(data, dict) and data.get("ok") is not False:
             is_batch = isinstance(data.get("jobs"), list)
             raw_jobs = [j for j in data["jobs"] if isinstance(j, dict)] if is_batch else [data]
             completed_engines: list[str] = []
-            ok_count = 0
             for j in raw_jobs:
                 st = str(j.get("status") or "").strip().lower()
                 raw_eng = str(j.get("engine") or ("" if is_batch else req_args.get("engine") or "")).strip().lower()
                 mapped = _EXT_ENGINE_MAP.get(raw_eng)
                 jid = str(j.get("jobId") or "").strip()
                 if st == "completed" and not j.get("error") and j.get("ok") is not False:
-                    ok_count += 1
                     if mapped and mapped not in completed_engines:
                         completed_engines.append(mapped)
                     if jid:
                         _PENDING_REVIEW_JOBS.pop(jid, None)
                 elif st == "running" and jid and mapped:
-                    act = plan_store.get_active_plan(state_dir, project_id)
-                    if act is not None:
-                        _remember_review_job(jid, project_id, str(act["id"]), int(act["change_version"]), mapped)
-            if completed_engines or (not is_batch and ok_count == 1):
-                plan_store.record_verification(state_dir, project_id, "ext_review", engines=completed_engines or None)
+                    _remember_review_job(jid, project_id, snap[0], snap[1], snap[2], mapped)
+            if completed_engines:
+                plan_store.record_verification(
+                    state_dir,
+                    project_id,
+                    "ext_review",
+                    engines=completed_engines,
+                    expected_plan_id=snap[0],
+                    expected_approved_revision=snap[1],
+                    expected_change_version=snap[2],
+                )
         return
 
     if action == "agent_job_status":
@@ -269,7 +357,7 @@ def on_tool_succeeded(
                 rec = _PENDING_REVIEW_JOBS.get(jid) if jid else None
                 if not rec:
                     continue
-                rec_proj, rec_plan_id, rec_cv, rec_eng = rec
+                rec_proj, rec_plan_id, rec_arev, rec_cv, rec_eng = rec
                 j_proj = str(j.get("projectId") or "").strip()
                 if rec_proj != project_id or (j_proj and j_proj != project_id):
                     continue
@@ -277,8 +365,13 @@ def on_tool_succeeded(
                 if st == "completed" and not j.get("error"):
                     _PENDING_REVIEW_JOBS.pop(jid, None)
                     plan_store.record_verification(
-                        state_dir, project_id, "ext_review",
-                        engines=[rec_eng], expected_plan_id=rec_plan_id, expected_change_version=rec_cv,
+                        state_dir,
+                        project_id,
+                        "ext_review",
+                        engines=[rec_eng],
+                        expected_plan_id=rec_plan_id,
+                        expected_approved_revision=rec_arev,
+                        expected_change_version=rec_cv,
                     )
                 elif st in ("failed", "cancelled", "timeout"):
                     _PENDING_REVIEW_JOBS.pop(jid, None)
@@ -296,52 +389,83 @@ def on_tool_succeeded(
         plan_store.bump_change_version(state_dir, project_id)
 
 
+def _low_difficulty_warning(plan: dict[str, Any]) -> str:
+    ext_authors = {"agy", "codex", "gemini_web"}
+    low_ext = (
+        (plan.get("difficulty") == "low" and plan.get("author_engine") in ext_authors)
+        or any(
+            (s.get("difficulty") or plan.get("difficulty")) == "low" and s.get("author_engine") in ext_authors
+            for s in (plan.get("steps") or []) if isinstance(s, dict)
+        )
+    )
+    return "低难度任务默认由主控直做（host）；若非用户本轮显式指定外引擎，请改回 host。" if low_ext else ""
+
+
+def _wait_for_plan_approval(state_dir: Path, plan: dict[str, Any], wait_sec: int, warn: str) -> dict[str, Any]:
+    clamped_wait = max(0, min(60, int(wait_sec or 0)))
+    if clamped_wait > 0 and plan.get("status") == "pending_approval" and plan.get("archived_at") is None:
+        deadline = time.monotonic() + clamped_wait
+        latest: dict[str, Any] | None = plan
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+            latest = plan_store.get_plan(state_dir, plan["id"])
+            if latest is None:
+                return {"ok": True, "plan": None, "deleted": True}
+            if latest.get("status") != "pending_approval" or latest.get("archived_at") is not None:
+                break
+        res: dict[str, Any] = {
+            "ok": True,
+            "plan": latest,
+            "waiting": latest.get("status") == "pending_approval" and latest.get("archived_at") is None,
+        }
+        if warn:
+            res["warning"] = warn
+        return res
+    res = {"ok": True, "plan": plan}
+    if warn:
+        res["warning"] = warn
+    return res
+
+
 def register_plan_tools(ctx: Any, state_dir: Path) -> None:
     """Register zero-approval MCP planning tools on PluginContext."""
     mcp = ctx.mcp
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def plan_upsert(
-        title: str = "",
-        goal: str = "",
+        title: str | None = None,
+        goal: str | None = None,
         plan_id: str = "",
-        difficulty: str = "medium",
+        difficulty: str | None = None,
         reuse_checked: bool | None = None,
-        reuse_note: str = "",
-        author_engine: str = "",
+        reuse_note: str | None = None,
+        author_engine: str | None = None,
         reviewer_engine: str | None = None,
         reviewer_engines: list[str] | None = None,
-        commit_mode: str = "manual",
+        commit_mode: str | None = None,
         review_timing: str | None = None,
         target_files: list[str] | None = None,
         steps: list[dict[str, Any]] | None = None,
+        step_overrides: dict[str, Any] | None = None,
+        expected_revision: int | None = None,
         submit: bool = False,
-        worktree: str = "",
+        wait_sec: int = 0,
+        worktree: str | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """创建或更新项目规划草稿；传 submit=true 提交用户审批（需填 title 且确认 reuse_checked=true 或填 reuse_note）。steps 支持 id, title, what, why, check, difficulty, author_engine, reviewer_engines。"""
+        """创建或更新项目规划草稿；传 submit=true 提交用户审批（需填 title 且确认 reuse_checked=true 或填 reuse_note），可配 wait_sec 零写库轮询等待审批。"""
         project_id, _, _ = ctx.projects.select(project, None)
         plan = plan_store.upsert_plan(
-            state_dir,
-            project_id=project_id,
-            plan_id=plan_id,
-            worktree=worktree or None,
-            title=title or None,
-            goal=goal or None,
-            difficulty=difficulty or None,
-            reuse_checked=reuse_checked,
-            reuse_note=reuse_note or None,
-            author_engine=author_engine or None,
-            reviewer_engine=reviewer_engine,
-            reviewer_engines=reviewer_engines,
-            commit_mode=commit_mode or None,
-            review_timing=review_timing,
-            target_files=target_files,
-            steps=steps,
-            submit=submit,
-            from_user=False,
+            state_dir, project_id=project_id, plan_id=plan_id, worktree=worktree, title=title, goal=goal,
+            difficulty=difficulty, reuse_checked=reuse_checked, reuse_note=reuse_note, author_engine=author_engine,
+            reviewer_engine=reviewer_engine, reviewer_engines=reviewer_engines, commit_mode=commit_mode,
+            review_timing=review_timing, target_files=target_files, steps=steps, step_overrides=step_overrides,
+            expected_revision=expected_revision, submit=submit, from_user=False,
         )
-        return {"ok": True, "plan": plan}
+        return _wait_for_plan_approval(state_dir, plan, wait_sec, _low_difficulty_warning(plan))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def plan_step(
@@ -352,7 +476,7 @@ def register_plan_tools(ctx: Any, state_dir: Path) -> None:
         job_id: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """更新规划中某一步骤的状态（pending/in_progress/done/skipped）与检查点备注。"""
+        """更新规划中某一步骤的状态（pending/in_progress/done/skipped）与检查点备注（仅 active 规划允许）。"""
         project_id, _, _ = ctx.projects.select(project, None)
         existing = plan_store.get_plan(state_dir, plan_id)
         if existing is None:
@@ -375,8 +499,6 @@ def register_plan_tools(ctx: Any, state_dir: Path) -> None:
             raise ValueError(f"Plan not found: {plan_id}")
         if existing["project_id"] != project_id:
             raise ValueError(f"Plan {plan_id} belongs to project {existing['project_id']}, not {project_id}")
-        if existing["status"] in ("draft", "pending_approval"):
-            raise PermissionError(f"计划 #{plan_id} 尚未激活（当前状态：{existing['status']}），不能结单。")
         plan = plan_store.complete_plan(state_dir, plan_id, summary=summary, force=False)
         return {"ok": True, "plan": plan}
 

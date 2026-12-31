@@ -18,27 +18,25 @@ from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner
 
 class RouteTests(unittest.TestCase):
     def test_complexity_and_defaults(self):
-        for size, complexity, model, effort in (
-            (299, "light", "fast", "medium"), (300, "standard", "deep", "medium"),
-            (1500, "standard", "deep", "medium"), (1501, "heavy", "deep", "high"),
-        ):
+        for size in (299, 300, 1500, 1501, 2200):
             self.assertEqual(resolve_gemini_web_route("  " + "a" * size + "\n"), {
-                "complexity": complexity, "model": model, "effort": effort,
+                "complexity": "standard", "model": "deep", "effort": "medium",
             })
-        for word in ("审计", "对比权衡", "ROOT Cause", "Proof", "架构"):
-            self.assertEqual(classify_gemini_web_complexity(word), "heavy")
-        for word in ("盲审", "评审", "code review", "blind review"):
-            self.assertEqual(classify_gemini_web_complexity(word), "light")
+        for word in ("审计", "对比权衡", "ROOT Cause", "Proof", "架构", "盲审", "code review"):
+            self.assertEqual(classify_gemini_web_complexity(word), "standard")
+            self.assertEqual(resolve_gemini_web_route(word), {
+                "complexity": "standard", "model": "deep", "effort": "medium",
+            })
 
     def test_independent_overrides(self):
         for alias in ("xhigh", "max", "ULTRA"):
             self.assertEqual(resolve_gemini_web_route(
                 "hi", model_policy="4 Hydrogen", effort_policy="low",
                 explicit_model=" web_auto ", explicit_effort=alias,
-            ), {"complexity": "light", "model": "web_auto", "effort": "high"})
+            ), {"complexity": "standard", "model": "web_auto", "effort": "high"})
         self.assertEqual(resolve_gemini_web_route(
             "audit", model_policy="web_auto", effort_policy="low", explicit_effort="auto",
-        ), {"complexity": "heavy", "model": "web_auto", "effort": "low"})
+        ), {"complexity": "standard", "model": "web_auto", "effort": "low"})
 
     @unittest.skipUnless(shutil.which("node"), "Node required for DOM expression test")
     def test_dom_lock_signals(self):
