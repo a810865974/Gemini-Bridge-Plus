@@ -265,8 +265,8 @@ def uia_extract_latest_turn_sample(
     bstr_prop_fn: Callable[[Any, int], str],
     *,
     is_permission_choice: Callable[[str], Any] | None = None,
-    max_visited: int = 4096,
-    timeout: float = 1.0,
+    max_visited: int = 8192,
+    timeout: float = 1.5,
 ) -> dict[str, Any]:
     """Read latest turn prompt, sequence, native RID, and tri-state identity with strict reverse boundary."""
     found_raw = ""
@@ -336,6 +336,8 @@ def uia_extract_latest_turn_sample(
     if dom_turn_seq is None and tentative_seq is not None:
         dom_turn_seq = tentative_seq
 
+    if not walk_ok:
+        logger.debug("UIA reverse walk incomplete (max_visited=%s, timeout=%.2fs)", max_visited, timeout)
     if not walk_ok or dom_turn_seq is None:
         identity_status, resolved_rid = "unknown", ""
     elif saw_approval and (approval_rids - current_rids):

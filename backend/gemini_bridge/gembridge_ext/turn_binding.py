@@ -655,6 +655,7 @@ def resolve_tool_start(
     if active != cid:
         ctx = {}
     status = ctx.get("identityStatus")
+    caller_supplied_prompt = turn_prompt is not None
     rid = ctx.get("turnId") if status == "confirmed" else ""
     if turn_id and turn_id != rid:
         ctx = {}
@@ -683,7 +684,10 @@ def resolve_tool_start(
             mapped = {"card_id": previous[0]}
     card_id = card_id or gemini_client_state.execution_card(
         cid, turn_id or "", preferred=mapped["card_id"] if mapped else "", captured=ctx.get("cardId", ""),
+        unknown_fallback=(status == "unknown"),
     )
+    if status == "unknown" and not caller_supplied_prompt and ctx.get("cardId") and card_id != ctx.get("cardId"):
+        turn_prompt = None
     if status == "pending" and not turn_id:
         pending = dict(chat_id=cid, tab_instance_id=ctx.get("tabInstanceId") or "",
                        dom_turn_seq=ctx.get("domTurnSeq"), submission_seq=ctx.get("submissionSeq") or 0,

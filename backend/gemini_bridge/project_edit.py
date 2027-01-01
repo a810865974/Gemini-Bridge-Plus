@@ -891,7 +891,7 @@ def add_edit_tools(mcp, projects):
     def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
                    max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
                    project: str | None = None, worktree: str | None = None) -> dict:
-        """按行读取单个 UTF-8 文件，返回原文、next_line 和用于补丁校验的整文件 sha256。"""
+        """按行读单文件（含 next_line/sha256）；多文件或符号查证优先用 project_inspect。"""
         _, _, checkout = projects.select(project, worktree)
         return lines_at(projects.path(checkout, path), start_line, max_lines)
 
@@ -908,7 +908,7 @@ def add_edit_tools(mcp, projects):
                     expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None,
                     dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
                     project: str | None = None, worktree: str | None = None) -> dict:
-        """局部修改单个已有文件，按原文将 old_text 精确替换为 new_text。可用 start_line 消歧、expected_sha256 前缀校验版本。拒绝歧义或重叠，dry_run 仅预览差异。syntax_check 适用于 Python/JSON。"""
+        """局部改单文件，精确替换 old_text 为 new_text（支持 start_line、expected_sha256、dry_run、Python/JSON syntax_check；拒歧义/重叠）。已读清锚点的 ≥2 文件改用 patch_project_files。"""
         project_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run,

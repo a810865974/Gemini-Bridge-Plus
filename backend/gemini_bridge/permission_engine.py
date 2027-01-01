@@ -621,6 +621,9 @@ class Permissions:
             return "interrupted", None
         # Log task output on explicit status reads. Never persist bearer download URLs in the activity feed.
         state = data.get("state") or data.get("status")
+        if not result.isError and (data.get("blocked") is True or state == "blocked"):
+            log = data.get("reason") or data.get("reminder") or data.get("error")
+            return "blocked", log[-1600:] if isinstance(log, str) else None
         if result.isError:
             status = "failed"
         elif state in ("running", "pending", "queued", "failed", "cancelled", "timed_out", "interrupted"):
@@ -803,7 +806,7 @@ class Permissions:
                 self.store.event(db, None, cid, scope.project, name, state, summary, log, **context)
             else:
                 approval = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
-                approval_status = state if state in ("failed", "interrupted") else "succeeded"
+                approval_status = state if state in ("failed", "interrupted", "blocked") else "succeeded"
                 if failure is None:
                     summary = f"{summary} · {t(f'activity.status.{state}', lang=lang)}"
                 # Use MCP wire names (_meta) so annotations survive the approval round trip.

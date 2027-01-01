@@ -370,9 +370,9 @@ def open_plan_window(
             title=title,
             url=assets.plan_detail_url(pid),
             js_api=api,
-            width=780,
-            height=640,
-            min_size=(620, 480),
+            width=1040,
+            height=700,
+            min_size=(760, 480),
             resizable=True,
         )
 

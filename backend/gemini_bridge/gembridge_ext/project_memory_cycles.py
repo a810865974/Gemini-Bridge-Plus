@@ -344,11 +344,12 @@ def _work(state, control):
     work = defaultdict(list)
     for row, job, extras in pairs:
         chat, tid = _text(row, "chat_id"), _text(row, "turn_id")
+        card_id = _text(row, "card_id")
         jp, ap = _text(job, "project_id"), _text(row, "project")
         conflict = bool(jp and ap and jp != ap)
         pid = jp or ap or UNASSIGNED
         source = _evidence(state, row, job, conflict, extra_activities=extras)
-        anchor = tid or ("job:" + _text(job, "job_id") if job else f"activity:{row['seq']}")
+        anchor = tid or card_id or ("job:" + _text(job, "job_id") if job else f"activity:{row['seq']}")
         if conflict:
             work[chat, anchor].append((ap, None))
         work[chat, anchor].append((pid, source))
@@ -557,7 +558,7 @@ def sync_project_memory_facts(state_dir, project_id):
     store = ProjectMemoryStore(state_dir, project_id)
     state = store.state
     control = _snapshot(state / "control.sqlite3", {
-        "activity": "seq project action status created summary log aid call_id job_id chat_id turn_id",
+        "activity": "seq project action status created summary log aid call_id job_id chat_id turn_id card_id",
         "engine_usage_records": "job_id project_id engine is_review started_ts finished_ts readonly status "
                                 "changed_files_json sub_steps_json ui_summary summary_preview ui_review_json prompt_preview",
         "chat_sessions": "chat_path project",

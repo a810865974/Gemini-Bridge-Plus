@@ -485,7 +485,23 @@ def _count_unified_diff_lines(diff_text: str) -> int:
     )
 
 
+def _has_active_plan_in_plan_mode(state_dir: Path | None, session: Any = None) -> bool:
+    if state_dir is None:
+        return False
+    try:
+        from ..plan_gate import get_plan_mode
+
+        if get_plan_mode(state_dir) == "off":
+            return False
+        project_id = str(session.get("project") or "") if isinstance(session, dict) else ""
+        return _pilot_policy._active_plan_for_prompt(state_dir, project_id=project_id) is not None
+    except Exception:
+        return False
+
+
 def _claim_audit_hint(state_dir, session, turn_key):
+    if _has_active_plan_in_plan_mode(state_dir, session):
+        return ""
     try:
         modes = _pilot_policy.effective_scout_modes(state_dir)
     except Exception:

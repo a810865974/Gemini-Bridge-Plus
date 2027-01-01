@@ -403,11 +403,6 @@ class MultiEngineManager:
                     "copilot_web 引擎仅用于只读咨询/圆桌（agent_consult），不支持直接改写项目文件。"
                 )
             if is_gemini_web_engine(raw_eng):
-                if not readonly and not explicit_override:
-                    raise ValueError(
-                        "gemini_web 引擎默认仅用于只读咨询/审查（agent_consult）；"
-                        "如用户明确要求由网页分身写代码，请传 explicit_override=True。"
-                    )
                 return self._pick_gemini_web_slot(
                     active_cfg,
                     requested=raw_eng,
@@ -437,7 +432,7 @@ class MultiEngineManager:
             if prev_eng in VALID_ENGINES and enabled.get(prev_eng, False):
                 if is_gemini_web_engine(prev_eng):
                     prev_q = self._get_latest_5h_quotas().get(prev_eng)
-                    if readonly and not self._check_cooldown(prev_eng) and (not isinstance(prev_q, (int, float)) or prev_q > 0):
+                    if not self._check_cooldown(prev_eng) and (not isinstance(prev_q, (int, float)) or prev_q > 0):
                         return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
                 elif prev_eng == "copilot_web":
                     if readonly:
@@ -451,7 +446,7 @@ class MultiEngineManager:
         ]
         web_any_on = enabled["gemini_web"] or enabled["gemini_web_2"]
         if not cli_candidates:
-            if readonly and web_any_on:
+            if web_any_on:
                 picked, _, note = self._pick_gemini_web_slot(
                     active_cfg,
                     requested="gemini_web",
@@ -461,11 +456,6 @@ class MultiEngineManager:
                     enabled=enabled,
                 )
                 return picked, True, note or f"CLI 引擎均已关闭，自动降级至 {picked}"
-            if not readonly and web_any_on:
-                raise RuntimeError(
-                    "Codex 与 AGY 写引擎开关均已关闭或已禁用自动调用，请在控制台启用或开启自动调用（可传 explicit_override=True 强制调用），"
-                    "或由主控直接使用本地文件工具修改（只读审阅仍可用 gemini_web）。"
-                )
             raise RuntimeError(
                 "所有协同引擎开关均已关闭或已禁用自动调用，请在控制台启用或开启自动调用（可传 explicit_override=True 强制调用），或由主控直接处理。"
             )

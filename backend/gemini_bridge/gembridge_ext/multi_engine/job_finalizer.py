@@ -8,6 +8,10 @@ from typing import Any, Callable
 from ..effective_policy import resolve_effective_policy
 from .common import _now_iso
 from .delegate_guard import _count_unified_diff_lines, build_review_policy
+from .scene_prompts import (
+    REVIEW_STOP_GATE_TEXT,
+    REVIEW_TERMINAL_FAIL_STATUSES as _REVIEW_TERMINAL_FAIL_STATUSES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +22,38 @@ _EXT_REVIEW_ENGINE_MAP = {
     "copilot_web": "copilot",
     "copilot": "copilot",
 }
+
+
+def _in_active_plan_mode(state_dir: Any, project_id: str) -> bool:
+    if state_dir is None:
+        return False
+    try:
+        from ..plan_gate import get_plan_mode
+
+        if get_plan_mode(state_dir) == "off":
+            return False
+        from .. import plan_store
+
+        return plan_store.get_active_plan(state_dir, project_id) is not None
+    except Exception:
+        return False
+
+
+def _apply_terminal_review_stop_gate(
+    terminal: dict[str, Any],
+    job: dict[str, Any],
+    final_status: str,
+) -> dict[str, Any]:
+    is_review = bool(job.get("review") or job.get("isReview"))
+    st = str(final_status or "").strip().lower()
+    if is_review and st in _REVIEW_TERMINAL_FAIL_STATUSES:
+        notes = list(terminal.get("notes") or [])
+        if REVIEW_STOP_GATE_TEXT not in notes:
+            notes.append(REVIEW_STOP_GATE_TEXT)
+        terminal["notes"] = notes
+        terminal["stopRequired"] = True
+        terminal["nextAction"] = "ask_user"
+    return terminal
 
 
 def _stamp_ext_review_if_applicable(mgr: Any, job: dict[str, Any], final_status: str) -> None:
@@ -101,7 +137,9 @@ def finalize_terminal_job(
                     verify_exit_code=job.get("verifyExitCode"), job_id=job.get("jobId", ""),
                     copilot_mode=live.cw_review_mode, copilot_web_enabled=live.copilot_web_enabled,
                 )
-            if policy and policy["tag"]:
+            if policy and policy["tag"] and not _in_active_plan_mode(
+                getattr(mgr, "state", None), str(job.get("projectId") or "")
+            ):
                 rev_tag, rev_decision = policy["tag"], policy["decision"]
                 cw_tag, cw_decision = policy.get("cwTag", ""), policy.get("cwDecision", "")
                 if rev_decision == "needed":
@@ -167,12 +205,12 @@ def finalize_terminal_job(
         except Exception as exc:
             job["notes"].append(f"持久化用量记录失败: {exc}")
         _stamp_ext_review_if_applicable(mgr, terminal, final_status)
-        return terminal
+        return _apply_terminal_review_stop_gate(terminal, job, final_status)
     except Exception as exc:
         job["notes"].append(f"终态整理异常: {exc}")
         job.pop("_liveBaselineCache", None)
         job.pop("_liveBaselines", None)
-        return dict(
+        fallback = dict(
             job,
             status=final_status,
             error=job.get("error") or str(exc),
@@ -182,3 +220,4 @@ def finalize_terminal_job(
             finishedTs=time.time(),
             progress=f"[{badge}] {final_status}",
         )
+        return _apply_terminal_review_stop_gate(fallback, job, final_status)

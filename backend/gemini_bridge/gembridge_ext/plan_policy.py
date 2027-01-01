@@ -445,3 +445,113 @@ def evaluate_completion(plan: dict[str, Any], context: dict[str, Any] | None = N
                 })
 
     return {"allowed": not blockers, "blockers": blockers}
+
+
+_EXT_AUTHOR_ENGINES = frozenset({"agy", "codex", "gemini_web"})
+_HIGH_TIER_AUTHOR_ENGINES = frozenset({"agy", "codex"})
+_LOW_DRIFT_WARNING = "低难度任务默认由主控直做（host）；若非用户本轮显式指定外引擎，请改回 host。"
+_MEDIUM_DRIFT_WARNING = "中难度且预计≤11轮默认优先分身（gemini_web），避免引擎惯性漂移；若确需高档引擎请确认授权与额度。"
+
+
+def resolve_locked_author_engine(plan: dict[str, Any] | None) -> tuple[str, str]:
+    """Return (locked_author_engine, source_label) for active plan (in_progress step > plan default)."""
+    if not isinstance(plan, dict):
+        return "", ""
+    for step in (plan.get("steps") or []):
+        if isinstance(step, dict) and str(step.get("status") or "").strip().lower() == "in_progress":
+            step_author = str(step.get("author_engine") or "").strip().lower()
+            if step_author and step_author != "auto":
+                sid = str(step.get("id") or step.get("title") or "").strip()
+                return step_author, f"当前步骤 {sid}" if sid else "当前进行中步骤"
+            break
+    plan_author = str(plan.get("author_engine") or "").strip().lower()
+    if plan_author and plan_author != "auto":
+        return plan_author, "当前激活计划"
+    return "", ""
+
+
+def routing_drift_warning(
+    plan: dict[str, Any] | None = None,
+    *,
+    difficulty: str = "",
+    author_engine: str = "",
+) -> str:
+    """Return routing drift warning for plan/steps or a single (difficulty, author_engine) call."""
+    pairs: list[tuple[str, str]] = []
+    if isinstance(plan, dict):
+        plan_diff = str(plan.get("difficulty") or "").strip().lower()
+        plan_eng = str(plan.get("author_engine") or "").strip().lower()
+        if plan_diff and plan_eng:
+            pairs.append((plan_diff, plan_eng))
+        for step in (plan.get("steps") or []):
+            if not isinstance(step, dict):
+                continue
+            if str(step.get("status") or "").strip().lower() == "skipped":
+                continue
+            s_diff = str(step.get("difficulty") or plan_diff).strip().lower()
+            s_eng = str(step.get("author_engine") or plan_eng).strip().lower()
+            if s_diff and s_eng:
+                pairs.append((s_diff, s_eng))
+    if difficulty or author_engine:
+        d = str(difficulty or "").strip().lower()
+        e = str(author_engine or "").strip().lower()
+        if isinstance(plan, dict):
+            d = d or str(plan.get("difficulty") or "").strip().lower()
+            e = e or str(plan.get("author_engine") or "").strip().lower()
+        if d and e:
+            pairs.append((d, e))
+
+    warnings: list[str] = []
+    if any(d == "low" and e in _EXT_AUTHOR_ENGINES for d, e in pairs):
+        warnings.append(_LOW_DRIFT_WARNING)
+    if any(d == "medium" and e in _HIGH_TIER_AUTHOR_ENGINES for d, e in pairs):
+        warnings.append(_MEDIUM_DRIFT_WARNING)
+    return " ".join(warnings)
+
+
+def format_gate_guidance(code: str, *, mode: str = "strict", plan: dict[str, Any] | None = None) -> str:
+    """Return self-contained corrective guidance text attached to plan/completion gate denials."""
+    key = str(code or "").strip().lower()
+    if key == "no_active_plan":
+        return (
+            f"【纠偏规范】当前 planMode={mode}，写码前须先只读侦察必要范围，再调用 "
+            "plan_upsert(..., submit=True) 明确 target_files、author_engine、reviewer_engines、"
+            "review_timing 及 commit_mode，待用户在侧栏「规划」页审批激活后再执行写入。"
+        )
+    if key == "revision_mismatch":
+        pid = str((plan or {}).get("id") or "").strip()
+        label = f"计划 #{pid}" if pid else "当前规划"
+        return (
+            f"【纠偏规范】{label}已被修改，须等待用户在侧栏「规划」页重新审批激活"
+            "（使 revision 与 approved_revision 一致）后方可继续写入。"
+        )
+    if key == "author_mismatch":
+        locked, src = resolve_locked_author_engine(plan)
+        lock_desc = f"{src}已锁定执行方为 {locked}" if locked else "当前激活规划已锁定执行方"
+        return (
+            f"【纠偏规范】{lock_desc}，请传 engine=\"auto\" 或与锁定一致的 engine；"
+            "如需更换执行方，须先调用 plan_upsert(..., submit=True) 提交重审并激活后再派发。"
+        )
+    if key == "missing_target_files":
+        return (
+            f"【纠偏规范】planMode={mode} 模式下调用 agent_delegate 必须显式传入非空 target_files"
+            "（限定本次允许修改的精确文件路径），请补齐 target_files 后重试。"
+        )
+    if key == "verification_missing":
+        missing_items: list[str] = []
+        if isinstance(plan, dict):
+            cv = int(plan.get("change_version") or 0)
+            eff = resolve_effective_reviews(plan)
+            if cv > 0:
+                if eff["need_scout"] and int(plan.get("scout_verified_version") or 0) != cv:
+                    missing_items.append(f"scout(v{cv})")
+                stamps = plan.get("ext_review_stamps") or {}
+                for eng in eff["required_ext_engines"]:
+                    if int(stamps.get(eng) or 0) != cv:
+                        missing_items.append(f"{eng}(v{cv})")
+        miss_txt = f"当前欠缺核验/外审章：{', '.join(missing_items)}；" if missing_items else ""
+        return (
+            f"【纠偏规范】{miss_txt}结单前须按计划完成对应小模型复核（project_scout mode='verify'）"
+            "及外部审查（agent_consult review=True），并确保全部步骤已标记 done/skipped，或由用户人工豁免结单。"
+        )
+    return ""

@@ -879,8 +879,8 @@ class TestPlanStoreAndGate(unittest.TestCase):
             tools["plan_complete"](plan_id=active["id"], project="p2")
 
         p2_draft = plan_store.upsert_plan(self.root, project_id="p2", title="P2 Draft", reuse_checked=True, submit=False)
-        with self.assertRaises(PermissionError):
-            tools["plan_complete"](plan_id=p2_draft["id"], project="p2")
+        b = tools["plan_complete"](plan_id=p2_draft["id"], project="p2")
+        self.assertEqual((b["ok"], b["blocked"], b["status"]), (False, True, "blocked"))
 
     def test_async_review_stale_guard_and_ext_availability_ignores_review_mode(self) -> None:
         p = plan_store.upsert_plan(

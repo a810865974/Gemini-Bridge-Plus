@@ -960,9 +960,10 @@
         formatAction: (action) => window.gbLabels.formatActionLabel(action, state.lang),
         formatStatus: (status) => window.gbLabels.formatStepStatus(status, state.lang),
         renderStep(st, idx) {
-          const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
-          const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
-          const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+          const outcome = window.opsChat.classifyStepOutcome(st);
+          const blocked = outcome === "blocked";
+          const icon = outcome === "running" ? "🔄" : outcome === "real_error" ? "⚠️" : blocked || outcome === "soft_miss" ? "ℹ️" : "✅";
+          const pillCls = blocked || outcome === "running" ? "info" : outcome === "real_error" ? "warn" : outcome === "soft_miss" ? "" : "ok";
           const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
           const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
           const stepNodeKey = `step:${st.callId || st.id || `${st.createdAt || ""}:${idx}`}`;
@@ -975,7 +976,7 @@
                   <strong title="${esc(st.action || "")}">${esc(window.gbLabels.formatActionLabel(st.action, state.lang))}</strong>
                   <span class="td-ops-meta td-ops-inline-time">${formatStepMeta(st, { esc, formatTime: formatLocalTime, omitProject: true }, [tokStr, qStr])}</span>
                 </div>
-                <span class="pill ${pillCls}">${esc(window.gbLabels.formatStepStatus(st.status, state.lang))}</span>
+                <span class="pill ${pillCls}">${esc(window.gbLabels.formatStepStatus(blocked ? "blocked" : st.status, state.lang))}</span>
               </div>
               ${stepContent(st, esc, state.lang)}
             </div>

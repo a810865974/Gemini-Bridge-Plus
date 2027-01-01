@@ -12,9 +12,9 @@ from ..settings import read_json
 from .plan_policy import (
     EXT_ENGINES, VALID_AUTHOR_ENGINES, VALID_COMMIT_MODES, VALID_DIFFICULTIES,
     VALID_REVIEW_TIMINGS, VALID_STATUSES, VALID_STEP_STATUSES,
-    approval_spec, clean_choice, evaluate_completion, format_reviewer_engines,
-    norm_commit_mode, norm_reviewer_engines, norm_target_files,
-    normalize_plan_patch, resolve_effective_reviews,
+    approval_spec, clean_choice, evaluate_completion, format_gate_guidance,
+    format_reviewer_engines, norm_commit_mode, norm_reviewer_engines,
+    norm_target_files, normalize_plan_patch, resolve_effective_reviews,
 )
 
 __all__ = [
@@ -486,14 +486,16 @@ def complete_plan(
         non_waivable = [b for b in blockers if not b["waivable"]]
         waivable = [b for b in blockers if b["waivable"]]
         if non_waivable:
-            raise PermissionError(f"结单门禁拦截：{'；'.join(b['message'] for b in non_waivable)}")
+            guidance = format_gate_guidance("verification_missing", plan=plan)
+            raise PermissionError(f"结单门禁拦截：{'；'.join(b['message'] for b in non_waivable)}\n{guidance}")
 
         clean_waive = str(waive_reason or "").strip()[:300]
         if force:
             if not clean_waive:
                 raise ValueError("强制豁免结单必须填写非空的豁免原因 waive_reason。")
         elif waivable:
-            raise PermissionError(f"结单门禁拦截：尚未完成计划要求的核验：{'；'.join(b['message'] for b in waivable)}。")
+            guidance = format_gate_guidance("verification_missing", plan=plan)
+            raise PermissionError(f"结单门禁拦截：尚未完成计划要求的核验：{'；'.join(b['message'] for b in waivable)}。\n{guidance}")
 
         base_summary = str(summary or "").strip() or plan["summary"]
         if force:

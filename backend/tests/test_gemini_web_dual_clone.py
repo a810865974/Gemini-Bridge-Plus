@@ -130,24 +130,26 @@ class DualGeminiWebCloneTests(unittest.TestCase):
         self.assertEqual(eng, "gemini_web_2")
         self.assertIn("沿用", note)
 
-    def test_explicit_write_allowed_but_auto_write_excluded(self) -> None:
+    def test_write_allowed_and_auto_write_falls_back_to_gemini_web(self) -> None:
         save_multi_engine_config(
             self.state_dir,
             {"codexEnabled": False, "agyEnabled": False, "geminiWebEnabled": True, "geminiWeb2Enabled": True},
         )
-        # Auto write never routes to gemini_web or gemini_web_2
-        with self.assertRaises(RuntimeError):
-            self.mgr.resolve_engine_route(engine="auto", readonly=False)
+        # Auto write falls back to gemini_web when all CLI engines are disabled
+        eng_auto, auto_flag, _ = self.mgr.resolve_engine_route(engine="auto", readonly=False)
+        self.assertEqual(eng_auto, "gemini_web")
+        self.assertTrue(auto_flag)
 
-        # Without explicit_override, write on gemini_web_2 is rejected
-        with self.assertRaises(ValueError):
-            self.mgr.resolve_engine_route(engine="gemini_web_2", readonly=False, explicit_override=False)
-
-        # With explicit_override=True, write on gemini_web_2 is allowed
-        eng, _, _ = self.mgr.resolve_engine_route(
-            engine="gemini_web_2", readonly=False, explicit_override=True,
+        # Direct write on gemini_web and gemini_web_2 is allowed without explicit_override
+        eng1, _, _ = self.mgr.resolve_engine_route(
+            engine="gemini_web", readonly=False, explicit_override=False,
         )
-        self.assertEqual(eng, "gemini_web_2")
+        self.assertEqual(eng1, "gemini_web")
+
+        eng2, _, _ = self.mgr.resolve_engine_route(
+            engine="gemini_web_2", readonly=False, explicit_override=False,
+        )
+        self.assertEqual(eng2, "gemini_web_2")
 
     def test_quota_merge_tracks_web2_independently(self) -> None:
         save_multi_engine_config(

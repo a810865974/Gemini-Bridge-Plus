@@ -96,6 +96,7 @@ _EMPTY_CHAT: dict[str, Any] = {
     "submissionSeq": 0, "turnPrompt": "",
     "turnTitle": "", "url": "", "isGenerating": False,
     "awaitingConsent": False, "domTurnSeq": None, "tabInstanceId": "",
+    "sceneHints": (),
 }
 _PROBE_LOCK = threading.RLock()
 _CACHE_TS = 0.0  # Monotonic retry throttle for empty UIA results only.
@@ -130,6 +131,15 @@ def clean_gemini_chat_title(raw_title: str | None, *, max_len: int = 16) -> str:
     if max_len > 0 and len(s) > max_len:
         return s[: max_len - 1].rstrip("，。、 ·-:") + "…"
     return s
+
+
+def _strip_prompt_wrappers(raw_prompt: str | None) -> str:
+    """Strip '你说'/'You said' and @mention wrappers while keeping newlines and full length."""
+    s = str(raw_prompt or "").strip()
+    if not s:
+        return ""
+    s = _YOU_SAID_RE.sub("", s).strip()
+    return _strip_mentions(s)
 
 
 def clean_turn_prompt(raw_prompt: str | None, *, max_len: int = 240) -> str:
@@ -200,6 +210,7 @@ def _publish_sample(sample: dict[str, Any], **options):
         turn_prompt=sample.get("turnPrompt", ""), is_generating=sample.get("isGenerating", False),
         awaiting_consent=sample.get("awaitingConsent", False),
         dom_turn_seq=sample.get("domTurnSeq"), tab_instance_id=sample.get("tabInstanceId", ""),
+        scene_hints=sample.get("sceneHints"),
         **options,
     )
 
@@ -285,7 +296,15 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
                         sample = uia_extract_latest_turn_sample(
                             ctypes, uia, el, _vt, _release, _bstr_prop, is_permission_choice=permission_choice
                         )
-                        turn_prompt = clean_turn_prompt(sample["raw_prompt"])
+                        raw_prompt = sample.get("raw_prompt")
+                        raw_full = _strip_prompt_wrappers(raw_prompt)
+                        if raw_full and not permission_choice(raw_full):
+                            from .multi_engine.scene_prompts import match_turn_scenes
+
+                            scene_hints: tuple[str, ...] | None = match_turn_scenes(raw_full)
+                        else:
+                            scene_hints = None
+                        turn_prompt = clean_turn_prompt(raw_prompt)
                         identity_status = str(sample.get("identity_status") or "unknown")
                         dom_turn_seq = sample.get("dom_turn_seq")
                         rid = str(sample.get("rid") or "") if identity_status == "confirmed" else ""
@@ -301,6 +320,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
                             "awaitingConsent": bool(sample.get("awaiting_consent")),
                             "domTurnSeq": dom_turn_seq,
                             "tabInstanceId": _UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
+                            "sceneHints": scene_hints,
                         }
                         if cid:
                             return res
@@ -332,6 +352,7 @@ def set_cached_gemini_chat(
     awaiting_consent: bool = False,
     dom_turn_seq: int | None = None,
     tab_instance_id: str = "",
+    scene_hints: tuple[str, ...] | list[str] | None = None,
     now: float | None = None,
 ) -> None:
     global _CACHE_TS
@@ -340,7 +361,8 @@ def set_cached_gemini_chat(
         cid, chat_title, url, turn_id=turn_id, identity_status=identity_status,
         turn_prompt=turn_prompt,
         is_generating=is_generating, awaiting_consent=awaiting_consent,
-        dom_turn_seq=dom_turn_seq, tab_instance_id=tab_instance_id, now=now,
+        dom_turn_seq=dom_turn_seq, tab_instance_id=tab_instance_id,
+        scene_hints=scene_hints, now=now,
     )
     if not cid:
         _CACHE_TS = time.monotonic()

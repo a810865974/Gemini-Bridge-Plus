@@ -240,6 +240,34 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
         self.assertEqual(item["aiSummaryTags"], [])
         self.assertFalse(other["hasAiSummary"])
 
+    def test_host_direct_edit_card_without_turn_id_matches_card_id(self):
+        with closing(sqlite3.connect(self.state / "control.sqlite3")) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS activity(
+                    seq INTEGER PRIMARY KEY, project, action, status, created, summary, log, chat_id, turn_id, card_id
+                );
+            """)
+            db.executemany(
+                "INSERT INTO activity VALUES(NULL,?,?,?,?,?,?,?,?,?)",
+                [
+                    ("A", "apply_patch", "done", 101, "patch a.py", "a.py", "chat-direct", "", "ops_direct_1"),
+                    ("A", "apply_patch", "done", 102, "patch b.py", "b.py", "chat-direct", "", "ops_direct_1"),
+                ],
+            )
+        result = memory.distill_card_memory(
+            self.state, "A", "ops_direct_1", "chat-direct", card_id="ops_direct_1", turn_id="",
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["digest"], {**self.digest, "tags": []})
+        store = ProjectMemoryStore(self.state, "A")
+        with store.connection() as db:
+            rows = db.execute("SELECT card_key FROM memory_cycles WHERE visible").fetchall()
+        self.assertEqual([r[0] for r in rows], ["ops_direct_1", "ops_direct_1"])
+        cached = memory.distill_card_memory(
+            self.state, "A", "ops_direct_1", "chat-direct", mode="view", card_id="ops_direct_1", turn_id="",
+        )
+        self.assertTrue(cached["ok"] and cached["cached"], cached)
+
 
 class CallLlmUsageTests(unittest.TestCase):
     def test_call_llm_with_usage(self):

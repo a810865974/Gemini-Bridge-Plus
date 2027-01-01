@@ -308,6 +308,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     "agent_delegate",
   ]);
 
+  function isBlockedStep(st) {
+    return (window.opsChat?.classifyStepOutcome?.(st) ?? st.outcome ?? String(st.status || "").toLowerCase()) === "blocked";
+  }
+
   function hasGroupChanges(group) {
     if (!group || typeof group !== "object") return false;
     if (Number(group.fileCount || 0) > 0) return true;
@@ -315,7 +319,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     if (Array.isArray(group.checkpointIds) && group.checkpointIds.length > 0) return true;
     if (group.checkpointId) return true;
     if (group.hasDiff || group.hasChanges) return true;
-    return (group.steps || []).some((st) => st && (
+    return (group.steps || []).some((st) => st && !isBlockedStep(st) && (
       CHANGE_ACTIONS.has(st.action)
       || Boolean(st.checkpointId)
       || (Array.isArray(st.checkpointIds) && st.checkpointIds.length > 0)
@@ -507,7 +511,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const groupRealErrors = groupCount > 1
                 ? items.filter(({ st: item }) => (classify ? classify(item) === "real_error" : isOpsError(item.status))).length
                 : (classify ? (classify(st) === "real_error" ? 1 : 0) : (isOpsError(st.status) ? 1 : 0));
-              const icon = groupHasRunning ? "🔄" : groupRealErrors > 0 ? "⚠️" : "✅";
+              const icon = groupHasRunning ? "🔄" : groupRealErrors > 0 ? "⚠️" : isBlockedStep(st) ? "ℹ️" : "✅";
               const rawSummary = String(st.summary || "");
               const actionLabel = window.gbLabels.formatActionLabel(st.action, state.lang);
               let labelHtml = "";
@@ -643,7 +647,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
           const jrSig = jr
             ? `${jr.status || ""}/${jr.engine || ""}/${jr.model || ""}/${jr.effort || ""}/${jr.uiSummary || ""}/${jr.tokenUsage?.totalTokens ?? ""}/${_quotaSig(jr.quotaAfter)}`
             : "";
-          out += `\x1e${s.id || ""}\x1f${s.action || ""}\x1f${s.status || ""}\x1f${s.running ? 1 : 0}\x1f${s.summary || ""}\x1f${s.uiSummary || ""}\x1f${s.engine || ""}\x1f${s.model || ""}\x1f${s.effort || ""}\x1f${s.createdAt || ""}\x1f${s.tokenUsage?.totalTokens ?? ""}\x1f${_quotaSig(s.quotaAfter)}\x1f${jrSig}`;
+          out += `\x1e${s.id || ""}\x1f${s.action || ""}\x1f${s.status || ""}\x1f${s.outcome || ""}\x1f${s.running ? 1 : 0}\x1f${s.summary || ""}\x1f${s.uiSummary || ""}\x1f${s.engine || ""}\x1f${s.model || ""}\x1f${s.effort || ""}\x1f${s.createdAt || ""}\x1f${s.tokenUsage?.totalTokens ?? ""}\x1f${_quotaSig(s.quotaAfter)}\x1f${jrSig}`;
         }
       }
       return out;

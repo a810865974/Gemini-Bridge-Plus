@@ -241,5 +241,45 @@ class TestHostChromeChannel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["geminiWebWindowMode"], "foreground")
 
 
+    async def test_lease_chat_tab_evicts_hung_tab_on_cdp_timeout(self) -> None:
+        ch = HostChromeChannel(port=9223, idle_reap_sec=0)
+        closed_targets: list[str] = []
+        created_urls: list[str] = []
+        tabs = [{
+            "id": "t_hung", "type": "page",
+            "url": "https://gemini.google.com/app/chatA",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9223/page/t_hung",
+        }]
+
+        async def _fake_close(_port, ids, *, timeout=3.0):
+            closed_targets.extend(ids)
+            tabs[:] = [t for t in tabs if t["id"] not in ids]
+
+        async def _fake_create(url, *, port=9223, background=True, timeout=5.0):
+            created_urls.append(url)
+            tid = "t_blank" if url == "about:blank" else "t_fresh"
+            tab = {"id": tid, "type": "page", "url": url, "webSocketDebuggerUrl": f"ws://127.0.0.1:9223/page/{tid}"}
+            tabs.append(tab)
+            return tab
+
+        with (
+            patch.object(ch, "_ensure_chrome", new=AsyncMock(return_value=True)),
+            patch.object(host_channel, "list_targets", new=AsyncMock(side_effect=lambda *_a, **_kw: list(tabs))),
+            patch.object(host_channel, "_close_targets_via_browser_ws", side_effect=_fake_close),
+            patch.object(host_channel, "create_tab", side_effect=_fake_create),
+            patch.object(host_channel, "CdpSession", side_effect=lambda ws: _FakeCdpSession(ws)),
+        ):
+            with self.assertRaises(host_channel.CdpError):
+                async with ch.lease_chat_tab("https://gemini.google.com/app/chatA"):
+                    raise host_channel.CdpError("CDP Runtime.evaluate timed out after 2.0s")
+            self.assertEqual(closed_targets, ["t_hung"])
+            self.assertEqual(ch._chat_tab_id, "")
+            self.assertIn("about:blank", created_urls)
+
+            async with ch.lease_chat_tab("https://gemini.google.com/app/chatA") as sess:
+                self.assertEqual(ch._chat_tab_id, "t_fresh")
+                self.assertTrue(sess.connected)
+
+
 if __name__ == "__main__":
     unittest.main()

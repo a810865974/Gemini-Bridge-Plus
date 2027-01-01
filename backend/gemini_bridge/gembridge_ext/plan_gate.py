@@ -9,7 +9,7 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from ..permission_scope import Scope
-from . import plan_store
+from . import plan_policy, plan_store
 from .multi_engine.config import get_multi_engine_config
 
 PLAN_ACTIONS = frozenset({"plan_upsert", "plan_step", "plan_complete"})
@@ -73,7 +73,8 @@ def check_plan_gate(
             "decision": "deny",
             "reason": (
                 f"当前项目「{project_id}」无已激活的规划（planMode={mode}），本次写入已拦截。"
-                "请先调用 plan_upsert(..., submit=True) 提交规划并等待用户在侧栏「规划」页审批激活。"
+                "请先调用 plan_upsert(..., submit=True) 提交规划并等待用户在侧栏「规划」页审批激活。\n"
+                f"{plan_policy.format_gate_guidance('no_active_plan', mode=mode)}"
             ),
             "plan_id": "",
             "approved_revision": 0,
@@ -87,19 +88,52 @@ def check_plan_gate(
             "decision": "deny",
             "reason": (
                 f"当前激活计划 #{active['id']} 已被修改（revision={rev} != approved_revision={arev}），"
-                "请等待用户在侧栏「规划」页重新审批后再继续执行。"
+                "请等待用户在侧栏「规划」页重新审批后再继续执行。\n"
+                f"{plan_policy.format_gate_guidance('revision_mismatch', mode=mode, plan=active)}"
             ),
             "plan_id": active["id"],
             "approved_revision": arev,
             "out_of_scope": [],
         }
 
+    if action == "agent_delegate":
+        locked_author, lock_src = plan_policy.resolve_locked_author_engine(active)
+        if locked_author:
+            req_engine = str(args.get("engine") or "").strip().lower()
+            is_host_lock_violation = locked_author == "host" and not bool(args.get("explicit_override"))
+            is_ext_mismatch = (
+                bool(req_engine)
+                and req_engine != "auto"
+                and req_engine != locked_author
+                and not bool(args.get("explicit_override"))
+            )
+            if is_host_lock_violation or is_ext_mismatch:
+                detail = (
+                    "锁定由宿主直接执行，禁止委派给外部引擎"
+                    if is_host_lock_violation
+                    else f"本次 agent_delegate 显式指定了 {req_engine}"
+                )
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"执行方门禁拦截：{lock_src}已锁定执行方为 {locked_author}，"
+                        f"{detail}（当前计划 #{active['id']}）。\n"
+                        f"{plan_policy.format_gate_guidance('author_mismatch', mode=mode, plan=active)}"
+                    ),
+                    "plan_id": active["id"],
+                    "approved_revision": active["approved_revision"],
+                    "out_of_scope": [],
+                }
+
     if mode == "strict" and action == "agent_delegate":
         raw_tf = [str(x or "").strip() for x in (args.get("target_files") or []) if str(x or "").strip()]
         if not raw_tf:
             return {
                 "decision": "deny",
-                "reason": f"strict 模式下 agent_delegate 必须显式指定 target_files（当前计划 #{active['id']}）。",
+                "reason": (
+                    f"strict 模式下 agent_delegate 必须显式指定 target_files（当前计划 #{active['id']}）。\n"
+                    f"{plan_policy.format_gate_guidance('missing_target_files', mode=mode, plan=active)}"
+                ),
                 "plan_id": active["id"],
                 "approved_revision": active["approved_revision"],
                 "out_of_scope": [],
@@ -171,20 +205,8 @@ def on_tool_succeeded(
     plan_store.bump_change_version(state_dir, project_id)
 
 
-def _low_difficulty_warning(plan: dict[str, Any]) -> str:
-    ext_authors = {"agy", "codex", "gemini_web"}
-    low_ext = (
-        (plan.get("difficulty") == "low" and plan.get("author_engine") in ext_authors)
-        or any(
-            (s.get("difficulty") or plan.get("difficulty")) == "low" and s.get("author_engine") in ext_authors
-            for s in (plan.get("steps") or []) if isinstance(s, dict)
-        )
-    )
-    return "低难度任务默认由主控直做（host）；若非用户本轮显式指定外引擎，请改回 host。" if low_ext else ""
-
-
 _WAIT_LOCK = threading.Lock()
-_ACTIVE_WAITS: dict[str, threading.Event] = {}
+_ACTIVE_WAITS: dict[str, tuple[threading.Event, list[str]]] = {}
 
 
 def get_waiting_plan_id() -> str:
@@ -199,37 +221,46 @@ def cancel_plan_wait(plan_id: str = "") -> dict[str, Any]:
     cancelled: list[str] = []
     with _WAIT_LOCK:
         if cid:
-            ev = _ACTIVE_WAITS.get(cid)
-            if ev is not None:
-                ev.set()
+            slot = _ACTIVE_WAITS.get(cid)
+            if slot is not None:
+                slot[1][0] = "user_cancelled"
+                slot[0].set()
                 cancelled.append(cid)
         else:
-            for pid, ev in _ACTIVE_WAITS.items():
-                ev.set()
+            for pid, slot in _ACTIVE_WAITS.items():
+                slot[1][0] = "user_cancelled"
+                slot[0].set()
                 cancelled.append(pid)
     return {"ok": True, "cancelled": bool(cancelled), "planIds": cancelled}
 
 
+DEFAULT_SUBMIT_WAIT_SEC = 45
+MAX_WAIT_SEC = 60
+
+
 def _wait_for_plan_approval(state_dir: Path, plan: dict[str, Any], wait_sec: int, warn: str) -> dict[str, Any]:
-    clamped_wait = max(0, min(60, int(wait_sec or 0)))
+    clamped_wait = max(0, min(MAX_WAIT_SEC, int(wait_sec or 0)))
     if clamped_wait > 0 and plan.get("status") == "pending_approval" and plan.get("archived_at") is None:
         pid = str(plan["id"])
-        ev = threading.Event()
+        slot: tuple[threading.Event, list[str]] = (threading.Event(), [""])
+        ev, reason_box = slot
         with _WAIT_LOCK:
             prev = _ACTIVE_WAITS.get(pid)
             if prev is not None:
-                prev.set()
-            _ACTIVE_WAITS[pid] = ev
+                if not prev[1][0]:
+                    prev[1][0] = "superseded"
+                prev[0].set()
+            _ACTIVE_WAITS[pid] = slot
         deadline = time.monotonic() + clamped_wait
         latest: dict[str, Any] | None = plan
-        cancelled = False
+        woken = False
         try:
             while time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 if ev.wait(timeout=min(0.5, remaining)):
-                    cancelled = True
+                    woken = True
                     latest = plan_store.get_plan(state_dir, pid)
                     break
                 latest = plan_store.get_plan(state_dir, pid)
@@ -239,18 +270,40 @@ def _wait_for_plan_approval(state_dir: Path, plan: dict[str, Any], wait_sec: int
                     break
         finally:
             with _WAIT_LOCK:
-                if _ACTIVE_WAITS.get(pid) is ev:
+                if _ACTIVE_WAITS.get(pid) is slot:
                     _ACTIVE_WAITS.pop(pid, None)
-        if cancelled:
-            res: dict[str, Any] = {"ok": True, "plan": latest, "waiting": False, "waitingCancelled": True}
+                wake_reason = reason_box[0]
+        if woken:
+            if wake_reason == "superseded":
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "plan": latest,
+                    "waiting": False,
+                    "waitingCancelled": False,
+                    "waitingSuperseded": True,
+                }
+            else:
+                res = {
+                    "ok": True,
+                    "plan": latest,
+                    "waiting": False,
+                    "waitingCancelled": True,
+                    "hint": "用户已主动点击停止等待审批，请立即停止轮询并回复用户。",
+                }
             if warn:
                 res["warning"] = warn
             return res
+        still_waiting = bool(latest and latest.get("status") == "pending_approval" and latest.get("archived_at") is None)
         res = {
             "ok": True,
             "plan": latest,
-            "waiting": bool(latest and latest.get("status") == "pending_approval" and latest.get("archived_at") is None),
+            "waiting": still_waiting,
         }
+        if still_waiting:
+            res["hint"] = (
+                f'用户仍在审阅规划，请调用 plan_upsert(plan_id="{pid}", wait_sec={DEFAULT_SUBMIT_WAIT_SEC}) '
+                "继续零写库轮询等待审批，直到状态变更为 active/deleted 或收到 waitingCancelled=true。"
+            )
         if warn:
             res["warning"] = warn
         return res
@@ -282,11 +335,11 @@ def register_plan_tools(ctx: Any, state_dir: Path) -> None:
         step_overrides: dict[str, Any] | None = None,
         expected_revision: int | None = None,
         submit: bool = False,
-        wait_sec: int = 0,
+        wait_sec: int | None = None,
         worktree: str | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """创建或更新项目规划草稿；传 submit=true 提交用户审批（需填 title 且确认 reuse_checked=true 或填 reuse_note），可配 wait_sec 零写库轮询等待审批。"""
+        """创建或更新项目规划草稿；传 submit=true 提交用户审批（需填 title 且确认 reuse_checked=true 或填 reuse_note），submit=true 默认零写库等待审批（可由用户随时停止），超时返回 waiting=true 时按 hint 传 plan_id 续等。"""
         project_id, _, _ = ctx.projects.select(project, None)
         plan = plan_store.upsert_plan(
             state_dir, project_id=project_id, plan_id=plan_id, worktree=worktree, title=title, goal=goal,
@@ -295,7 +348,8 @@ def register_plan_tools(ctx: Any, state_dir: Path) -> None:
             review_timing=review_timing, target_files=target_files, steps=steps, step_overrides=step_overrides,
             expected_revision=expected_revision, submit=submit, from_user=False,
         )
-        return _wait_for_plan_approval(state_dir, plan, wait_sec, _low_difficulty_warning(plan))
+        effective_wait = (DEFAULT_SUBMIT_WAIT_SEC if submit else 0) if wait_sec is None else int(wait_sec)
+        return _wait_for_plan_approval(state_dir, plan, effective_wait, plan_policy.routing_drift_warning(plan))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def plan_step(
@@ -322,14 +376,24 @@ def register_plan_tools(ctx: Any, state_dir: Path) -> None:
         summary: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """将规划标记为完成（done）。若期间有代码改动且计划要求核验，将校验对应复核/外审凭据。"""
+        """将规划标记为完成（done）。仅在全部步骤 done 且所有必需复核/外审明确返回 completed 后调用，严禁与未完成的 project_scout 续等打包同轮调用。"""
         project_id, _, _ = ctx.projects.select(project, None)
         existing = plan_store.get_plan(state_dir, plan_id)
         if existing is None:
             raise ValueError(f"Plan not found: {plan_id}")
         if existing["project_id"] != project_id:
             raise ValueError(f"Plan {plan_id} belongs to project {existing['project_id']}, not {project_id}")
-        plan = plan_store.complete_plan(state_dir, plan_id, summary=summary, force=False)
+        try:
+            plan = plan_store.complete_plan(state_dir, plan_id, summary=summary, force=False)
+        except PermissionError as exc:
+            return {
+                "ok": False,
+                "blocked": True,
+                "status": "blocked",
+                "reason": str(exc),
+                "reminder": "前面有步骤或核验尚未完成，禁止结单；请等待全部步骤与复核/外审明确返回 completed 后，再单独调用 plan_complete。",
+                "plan": existing,
+            }
         return {"ok": True, "plan": plan}
 
     def resolve_plans(resolver, cid, action, arguments):

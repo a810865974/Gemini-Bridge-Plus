@@ -129,6 +129,13 @@
       </div>
     </nav>
 
+    <div class="hud-plan-wait-banner hidden" id="hud-plan-wait-banner" role="status" aria-live="polite">
+      <span class="hud-plan-wait-dot" aria-hidden="true"></span>
+      <span class="hud-plan-wait-text" id="hud-plan-wait-text">等待审批</span>
+      <button type="button" class="hud-plan-wait-btn is-primary" id="hud-plan-wait-open">去审批</button>
+      <button type="button" class="hud-plan-wait-btn" id="hud-plan-wait-stop" title="停止 AI 等待审批">停止</button>
+    </div>
+
     <!-- GROUPED LIVE & RECENT LOCAL OPERATIONS -->
     <section class="hud-pane active" id="hud-pane-ops">
       <div class="hud-tm-list" id="hud-ops-list">

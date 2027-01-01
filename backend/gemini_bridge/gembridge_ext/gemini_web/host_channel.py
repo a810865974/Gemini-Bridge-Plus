@@ -71,6 +71,18 @@ async def _close_targets_via_browser_ws(port: int, target_ids: list[str], *, tim
     return closed
 
 
+_UNHEALTHY_TAB_MARKERS = (
+    "timed out", "closed", "crashed", "detached", "unresponsive", "connect failed", "read error",
+)
+
+
+def _is_unhealthy_tab_error(exc: BaseException) -> bool:
+    if not isinstance(exc, CdpError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _UNHEALTHY_TAB_MARKERS)
+
+
 class HostChromeChannel:
     """Single-lock, single-chat-tab CDP coordinator for port 9223 on the persistent Gemini Web loop."""
 
@@ -165,6 +177,24 @@ class HostChromeChannel:
             self._chat_tab_id = self._chat_tab_url = ""
             return True
 
+    async def _evict_chat_tab_locked(self, tab_id: str, targets: list[dict[str, Any]] | None = None) -> None:
+        """Close an unresponsive/hung chat tab while keeping about:blank alive, and clear cached tab state."""
+        try:
+            cur_targets = targets if targets is not None else await list_targets(self.port, timeout=3.0)
+            has_blank = any(
+                isinstance(t, dict) and t.get("type") == "page" and str(t.get("id") or "") != tab_id
+                and str(t.get("url") or "").startswith("about:blank")
+                for t in cur_targets
+            )
+            if not has_blank:
+                await create_tab("about:blank", port=self.port, background=True, timeout=5.0)
+            await _close_targets_via_browser_ws(self.port, [tab_id], timeout=3.0)
+        except Exception as exc:
+            logger.debug("evict hung chat tab %s failed: %s", tab_id, exc)
+        finally:
+            if self._chat_tab_id == tab_id:
+                self._chat_tab_id = self._chat_tab_url = ""
+
     @asynccontextmanager
     async def lease_chat_tab(
         self, target_url: str, *, cfg: dict[str, Any] | None = None,
@@ -196,6 +226,7 @@ class HostChromeChannel:
                     raise CdpError("missing_tab_identity")
             self._chat_tab_id, self._chat_tab_url = tab_id, cur_url
             sess = CdpSession(ws_url)
+            evict_tab = False
             try:
                 await sess.connect(timeout=min(3.0, timeout_s))
                 want_cid = gemini_chat_probe.parse_gemini_chat_url(target_url)
@@ -204,12 +235,19 @@ class HostChromeChannel:
                     await sess.send("Page.navigate", {"url": target_url}, timeout=min(5.0, timeout_s))
                     self._chat_tab_url = target_url
                 yield sess
+            except CdpError as exc:
+                if _is_unhealthy_tab_error(exc):
+                    evict_tab = True
+                raise
             finally:
                 try:
                     await asyncio.wait_for(sess.close(), 1.0)
                 except Exception:
                     pass
-                self._arm_idle_timer()
+                if evict_tab and tab_id:
+                    await self._evict_chat_tab_locked(tab_id, targets=targets)
+                else:
+                    self._arm_idle_timer()
 
     @asynccontextmanager
     async def lease_usage_tab(

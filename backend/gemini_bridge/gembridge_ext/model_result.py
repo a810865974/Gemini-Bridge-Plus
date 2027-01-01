@@ -186,7 +186,7 @@ def approval_payload(name, original, compact, *, omit_diff: bool = False):
                     raw = value
             if raw is None or not same_json(block.text, raw):
                 extra.append(block)
-        if raw is None or raw.get("interrupted_by_owner"):
+        if raw is None or raw.get("interrupted_by_owner") or raw.get("blocked"):
             return original.structuredContent, original.content
         projected = omit_patch_diff(name, raw) if use_omit else raw
         if use_compact:
@@ -215,7 +215,7 @@ def compact_response(name, result, *, compact: bool = True, omit_diff: bool = Fa
             return result
     try:
         raw = json.loads(block.text)
-        if not isinstance(raw, dict) or raw.get("interrupted_by_owner"):
+        if not isinstance(raw, dict) or raw.get("interrupted_by_owner") or raw.get("blocked"):
             return result
         sc = result.structuredContent
         carry_owner_msgs = None

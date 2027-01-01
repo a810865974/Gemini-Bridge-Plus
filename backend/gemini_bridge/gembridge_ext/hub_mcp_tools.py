@@ -50,6 +50,10 @@ TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "project_scout", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab", "chat_log_search"}
 GIT_SHIP_ACTIONS = {"git_ship"}
 
+from .multi_engine.scene_prompts import (
+    REVIEW_TERMINAL_FAIL_STATUSES as _REVIEW_TERMINAL_FAIL_STATUSES,
+)
+
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 
 _MODEL_JOB_CORE_KEYS = (
@@ -83,6 +87,8 @@ _MODEL_JOB_OPTIONAL_KEYS = (
     "logTail",
     "logTruncated",
     "browserState",
+    "stopRequired",
+    "nextAction",
 )
 _MODEL_JOB_LIST_KEYS = (
     "reviewPolicy",
@@ -674,7 +680,7 @@ def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict[str, Any]:
-        """定点只读查证。读取已知文件、符号、目录或精确检索目标；未知范围、遗漏排查和根因调查按当前侦察策略处理。
+        """定点只读查证。已知多目标单次合并 read_items/read_symbols/grep_queries/outline_files 批量读全，忌分轮逐个查；未知范围、遗漏排查和根因调查按当前侦察策略处理。
         list_dirs, search_query (filenames), grep_queries (<=12 concurrent; sparse hits auto-expand context unless grep_context=0), outline_files (symbols+ranges), read_symbols ([{path,symbol}], +sha256), read_items ([{path,start_line,max_lines}], +sha256), expand_hits ({limit:1..12,outline,symbols,fallback_lines:0..200,max_total_chars:1000..32000} auto-expands top hits). Ex: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
         _, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
@@ -912,6 +918,48 @@ def _register_chat_log_tools(ctx, state: Path) -> None:
         return search_chat_log(state, query, chat_id, limit)
 
 
+def _append_note(target: dict[str, Any], text: str) -> None:
+    if not text:
+        return
+    notes = list(target.get("notes") or [])
+    if text not in notes:
+        notes.append(text)
+    target["notes"] = notes
+
+
+def _mark_review_stop_gate(target: dict[str, Any]) -> None:
+    from .multi_engine.scene_prompts import REVIEW_STOP_GATE_TEXT
+
+    target["stopRequired"] = True
+    target["nextAction"] = "ask_user"
+    _append_note(target, REVIEW_STOP_GATE_TEXT)
+
+
+def _apply_review_stop_gate(target: dict[str, Any], *, is_review: bool, status: str | None = None) -> bool:
+    st = str(status if status is not None else target.get("status") or "").strip().lower()
+    if is_review and st in _REVIEW_TERMINAL_FAIL_STATUSES:
+        _mark_review_stop_gate(target)
+        return True
+    return False
+
+
+def _apply_consult_semantics(
+    resp: dict[str, Any], *, review: bool, engine_count: int = 1, jobs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    from .multi_engine.scene_prompts import REVIEW_SOP_SCENE_PROMPT, ROUNDTABLE_SCENE_PROMPT
+
+    if review:
+        _append_note(resp, REVIEW_SOP_SCENE_PROMPT)
+        if jobs is not None:
+            if any(_apply_review_stop_gate(j, is_review=True) for j in jobs if isinstance(j, dict)):
+                _mark_review_stop_gate(resp)
+        else:
+            _apply_review_stop_gate(resp, is_review=True)
+    elif engine_count >= 2:
+        _append_note(resp, ROUNDTABLE_SCENE_PROMPT)
+    return resp
+
+
 async def _fanout_agent_consult(
     ctx,
     me_mgr,
@@ -1036,13 +1084,18 @@ async def _fanout_agent_consult(
         or str(j.get("status") or "").lower() in _TERMINAL_JOB_STATUSES
         for j in projected_jobs
     )
-    return {
-        "ok": True,
-        "allDone": all_done,
-        "jobs": projected_jobs,
-        **({"waitError": wait_error} if wait_error is not None else {}),
-        "pilotGuard": me_mgr.get_pilot_guard_watermark(),
-    }
+    return _apply_consult_semantics(
+        {
+            "ok": True,
+            "allDone": all_done,
+            "jobs": projected_jobs,
+            **({"waitError": wait_error} if wait_error is not None else {}),
+            "pilotGuard": me_mgr.get_pilot_guard_watermark(),
+        },
+        review=review,
+        engine_count=len(clean_engines),
+        jobs=projected_jobs,
+    )
 
 
 def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, state_dir: Path | None = None) -> None:
@@ -1075,10 +1128,10 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, stat
         engines: list[str] | None = None,
         wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """只读咨询或审查，不修改文件。代码审查传 review=true；并发咨询用 engines 指定引擎列表（不含 auto），同范围追问可复用 conversation_id。调用 gemini_web 时按难度显式传 model/effort，缺省兜底中档不自动升 high。"""
+        """只读咨询或审查，不修改文件。涉及仓库文件时带 target_files/anchors 锚定范围；同任务同范围追问复用 conversation_id，跨任务或代码审查 R1 必须新开（R2+ 续接 R1 原会话）。代码审查传 review=true；并发咨询用 engines（不含 auto）；调 gemini_web 按难度显式传 model/effort，缺省兜底中档。"""
         if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
             project_id, _, root = ctx.projects.select(project, None)
-            return await _start_agent_job(
+            res = await _start_agent_job(
                 project_id=project_id,
                 project_root=root,
                 prompt=prompt,
@@ -1098,6 +1151,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, stat
                 cp_store=None,
                 connection_id=_current_connection_id(),
             )
+            return _apply_consult_semantics(res, review=review, engine_count=1) if isinstance(res, dict) else res
         return await _fanout_agent_consult(
             ctx,
             me_mgr,
@@ -1133,15 +1187,24 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr, *, stat
         plan_step_id: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """委派工作区编辑。默认 engine="auto" 遵循当前动态策略；仅用户明确指定引擎时传 explicit_override=true。用 target_files/anchors 限定范围，优先传 verify_cmds 由宿主验证；派 gemini_web 按难度显式传 model/effort，缺省兜底中档不自动升 high。"""
+        """委派工作区编辑。默认 engine="auto" 遵循当前动态策略；仅用户明确指定引擎时传 explicit_override=true。涉及仓库文件时带 target_files/anchors 锚定文件与行号；同范围续改复用 conversation_id，跨任务新开；优先传 verify_cmds 由宿主验证、禁外部自测；派 gemini_web 按难度显式传 model/effort，缺省兜底中档。"""
         project_id, _, root = ctx.projects.select(project, None)
         step_id = str(plan_step_id or "").strip()
+        effective_engine = engine
+        if state_dir is not None and not explicit_override and str(engine or "").strip().lower() in ("", "auto"):
+            active_plan = plan_store.get_active_plan(state_dir, project_id)
+            if active_plan is not None:
+                from . import plan_policy as _plan_policy
+
+                locked_author, _ = _plan_policy.resolve_locked_author_engine(active_plan)
+                if locked_author and locked_author != "host":
+                    effective_engine = locked_author
         try:
             res = await _start_agent_job(
                 project_id=project_id,
                 project_root=root,
                 prompt=prompt,
-                engine=engine,
+                engine=effective_engine,
                 readonly=False,
                 effort=effort,
                 model=model,
@@ -1237,18 +1300,23 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
                     continue
                 item_pv = pv_map.get(str(item.get("jobId") or ""))
                 delta_item = item if (include_log_tail or item.get("status") != "running") else preview_delta(item, item_pv)
-                projected_jobs.append(_with_health_note(_project_agent_job_for_model(delta_item)))
+                proj = _with_health_note(_project_agent_job_for_model(delta_item))
+                _apply_review_stop_gate(proj, is_review=bool(item.get("review") or item.get("isReview")))
+                projected_jobs.append(proj)
             all_done = all(
                 (j.get("ok") is False and "status" not in j)
                 or str(j.get("status") or "").lower() in _TERMINAL_JOB_STATUSES
                 for j in projected_jobs
             )
-            return {
+            resp = {
                 "ok": True,
                 "allDone": all_done,
                 "jobs": projected_jobs,
                 "pilotGuard": me_mgr.get_pilot_guard_watermark(),
             }
+            if any(j.get("stopRequired") is True for j in projected_jobs if isinstance(j, dict)):
+                _mark_review_stop_gate(resp)
+            return resp
         if job_id.strip():
             owner_pid = me_mgr.get_job_project_id(job_id)
             scoped_pid = None
@@ -1267,11 +1335,16 @@ def _register_agent_job_tools(ctx, me_mgr) -> None:
                 return {"ok": False, "error": f"未找到任务或无权访问: {job_id}"}
             from .multi_engine.manager import preview_delta
             projected = item if include_log_tail else preview_delta(item, preview_version)
-            return {
+            proj = _with_health_note(_project_agent_job_for_model(projected))
+            stopped = _apply_review_stop_gate(proj, is_review=bool(item.get("review") or item.get("isReview")))
+            resp = {
                 "ok": True,
-                "job": _with_health_note(_project_agent_job_for_model(projected)),
+                "job": proj,
                 "pilotGuard": me_mgr.get_pilot_guard_watermark(),
             }
+            if stopped:
+                _mark_review_stop_gate(resp)
+            return resp
         project_id, _, _ = ctx.projects.select(project, None)
         raw_jobs = me_mgr.list_jobs(limit=limit, project_id=project_id)
         return {

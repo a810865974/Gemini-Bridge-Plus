@@ -993,8 +993,25 @@
 .hud-plan-tab-dot.is-off { background: var(--muted, #94a3b8); opacity: 0.65; box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.16); }
 .hud-plan-pending-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 700; line-height: 1; background: #d97706; color: #fff; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .hud-plan-pending-badge.hidden { display: none; }
+.hud-plan-pending-badge.is-waiting { animation: planWaitPulse 2s ease-in-out infinite; }
 :root[data-theme="dark"] .hud-plan-pending-badge { background: #f59e0b; color: #18181b; }
-@media (prefers-reduced-motion: reduce) { .hud-ops-tab-caret, .hud-ops-tab-caret svg, .hud-ops-tab-menu { transition: none; } }
+@keyframes planWaitPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(217, 119, 6, 0.42); } 50% { box-shadow: 0 0 0 5px rgba(217, 119, 6, 0); } }
+.hud-plan-wait-banner { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid rgba(217, 119, 6, 0.28); background: rgba(245, 158, 11, 0.11); color: var(--text); font-size: 11.5px; line-height: 1.3; flex-shrink: 0; }
+.hud-plan-wait-banner.hidden { display: none; }
+.hud-plan-wait-dot { width: 7px; height: 7px; border-radius: 999px; background: #d97706; flex-shrink: 0; animation: planWaitPulse 2s ease-in-out infinite; }
+.hud-plan-wait-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #92400e; }
+.hud-plan-wait-btn { padding: 2px 7px; border-radius: var(--radius-sm, 6px); border: 1px solid rgba(217, 119, 6, 0.34); background: var(--card-bg); color: var(--text-2); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; flex-shrink: 0; transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease; }
+.hud-plan-wait-btn:hover { background: var(--subtle-bg); color: var(--text); }
+.hud-plan-wait-btn.is-primary { background: #d97706; border-color: #d97706; color: #fff; }
+.hud-plan-wait-btn.is-primary:hover { background: #b45309; border-color: #b45309; color: #fff; }
+:root[data-theme="dark"] .hud-plan-wait-banner { background: rgba(245, 158, 11, 0.14); border-bottom-color: rgba(251, 191, 36, 0.32); }
+:root[data-theme="dark"] .hud-plan-wait-dot { background: #fbbf24; }
+:root[data-theme="dark"] .hud-plan-wait-text { color: #fde68a; }
+:root[data-theme="dark"] .hud-plan-wait-btn.is-primary { background: #f59e0b; border-color: #f59e0b; color: #18181b; }
+:root[data-theme="dark"] .hud-plan-wait-btn.is-primary:hover { background: #d97706; border-color: #d97706; color: #18181b; }
+:root[data-anim-off="1"] .hud-plan-pending-badge.is-waiting,
+:root[data-anim-off="1"] .hud-plan-wait-dot { animation: none; }
+@media (prefers-reduced-motion: reduce) { .hud-ops-tab-caret, .hud-ops-tab-caret svg, .hud-ops-tab-menu { transition: none; } .hud-plan-pending-badge.is-waiting, .hud-plan-wait-dot { animation: none; } }
 
 /* Plans Tab Toolbar & Layered Multi-Stage Plan Cards */
 .hud-plan-toolbar { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--card-bg); flex-shrink: 0; }

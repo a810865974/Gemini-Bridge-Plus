@@ -450,7 +450,7 @@ def add_file_tools(
         max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES)] = READ_SIZE,
         encoding: Literal["utf8", "base64"] = "utf8",
     ) -> dict:
-        """按字节范围读取单个本地文件，用 next_offset 续读。二进制或非 UTF-8 内容用 base64。"""
+        """按字节读单文件（next_offset 续读；二进制用 base64）。多文件或代码查证优先用 project_inspect。"""
         p, expected_identity = _resolve_read_target(path, get_path, mcp)
         return _read_file_chunk(p, offset, max_bytes, encoding, expected_identity=expected_identity)
 
@@ -474,7 +474,7 @@ def add_file_tools(
         encoding: Literal["utf8", "base64"] = "utf8",
         overwrite: bool = False,
     ) -> str:
-        """新建或整文件替换单个本地文件。替换需 overwrite=true，父目录须已存在。"""
+        """新建/替换单文件（overwrite=true 覆盖，父目录须存在）；同轮 ≥2 个 UTF-8 文件用 write_project_files。"""
         p = get_path(path)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
         written = _write_file_checked(p, path, data, overwrite, projects)

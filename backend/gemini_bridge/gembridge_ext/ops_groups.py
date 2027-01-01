@@ -365,7 +365,8 @@ def _extract_step_changed_files(step: dict[str, Any]) -> list[str]:
     action = str(step.get("action") or "").strip()
     if action not in _GEMINI_WEB_FILE_MUTATING_ACTIONS:
         return []
-    if step.get("running") or _ERR_RE.search(str(step.get("status") or "")):
+    status = str(step.get("status") or "")
+    if step.get("running") or status.lower() == "blocked" or _ERR_RE.search(status):
         return []
     summary = str(step.get("summary") or "").strip()
     if action == "delete_file" and ("预览" in summary or "preview" in summary.lower()):
@@ -476,6 +477,8 @@ def _resolve_card_error_state(group: dict[str, Any]) -> None:
             st["outcome"] = "running"
             if not _is_engine_root(st):
                 pending_running.append(st)
+        elif eff and eff.lower() == "blocked":
+            st["outcome"] = "blocked"
         else:
             st["outcome"] = "ok"
             if pending_running and act:

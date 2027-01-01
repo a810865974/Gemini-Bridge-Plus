@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from gemini_bridge.gembridge_ext import gemini_chat_probe as probe
 from gemini_bridge.gembridge_ext import gemini_client_state as state
+from gemini_bridge.gembridge_ext import turn_binding
 
 RID_1 = "a1b2c3d4e5f60001"
 RID_2 = "a1b2c3d4e5f60002"
@@ -170,6 +172,47 @@ class TestNativeTurnState(unittest.TestCase):
         )
         self.assertEqual(self.events[0]["turnId"], RID_1)
         self.assertEqual(self.events[2]["turnId"], RID_2)
+
+    def _start_unknown_tool(self, now: float) -> tuple[str, str | None]:
+        ctx = state.get_chat_snapshot("chat_u")
+        self.assertEqual(ctx["identityStatus"], "unknown")
+        with patch.object(probe, "get_active_gemini_chat", return_value=ctx), patch.object(state.time, "time", return_value=now):
+            _, _, _, prompt, _, _, card = turn_binding.resolve_tool_start(
+                chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
+            )
+        return card, prompt
+
+    def test_transient_unknown_keeps_live_card(self) -> None:
+        state.publish_observation("chat_u", turn_id=RID_1, turn_prompt="原始问题", is_generating=True, observed_at=10)
+        card = state.execution_card("chat_u", RID_1, now=10)
+        state.publish_observation("chat_u", identity_status="unknown", observed_at=11)
+        self.assertEqual(self._start_unknown_tool(12), (card, "原始问题"))
+
+    def test_unknown_tool_after_settlement_gets_clean_card(self) -> None:
+        first = state.publish_observation("chat_u", turn_id=RID_1, turn_prompt="原始问题", is_generating=True, now=1)
+        state.publish_observation("chat_u", turn_id=RID_1, is_generating=False, now=2)
+        state.publish_observation("chat_u", turn_id=RID_1, is_generating=False, now=5)
+        self.assertEqual(self.events[-1]["type"], "turn_settled")
+        state.publish_observation("chat_u", identity_status="unknown")
+        card, prompt = self._start_unknown_tool(6)
+        self.assertNotEqual(card, first["cardId"])
+        self.assertIsNone(prompt)
+        self.assertEqual(state.get_chat_snapshot("chat_u")["turnPrompt"], "")
+
+    def test_unknown_tool_after_idle_timeout_gets_clean_card(self) -> None:
+        state.publish_observation("chat_u", identity_status="unknown", turn_prompt="原始问题", observed_at=10)
+        old_card, _ = self._start_unknown_tool(10)
+        state.publish_observation("chat_u", identity_status="unknown", observed_at=610)
+        card, prompt = self._start_unknown_tool(611)
+        self.assertNotEqual(card, old_card)
+        self.assertIsNone(prompt)
+        snap = state.get_chat_snapshot("chat_u")
+        self.assertEqual((snap["cardId"], snap["turnPrompt"], snap["turnTitle"]), (card, "", ""))
+
+    def test_unknown_new_prompt_rotates_card_immediately(self) -> None:
+        first = state.publish_observation("chat_u", turn_id=RID_1, turn_prompt="原始问题")
+        second = state.publish_observation("chat_u", identity_status="unknown", turn_prompt="新的问题")
+        self.assertNotEqual(second["cardId"], first["cardId"])
 
     def test_unknown_preserves_metadata_and_never_splits_or_settles(self) -> None:
         s1 = state.publish_observation(

@@ -60,6 +60,7 @@
   });
 
   const STEP_STATUS_ZH = Object.freeze({
+    blocked: "流程提醒",
     succeeded: "成功",
     success: "成功",
     ok: "成功",
@@ -107,11 +108,11 @@
       color: "#2563eb", background: "rgba(59, 130, 246, 0.14)",
     }),
     gemini_web: Object.freeze({
-      name: "Gemini Web", shortName: "Gemini Web", readonly: true, avatar: "icons/avatar-gemini.png",
+      name: "Gemini Web", shortName: "Gemini Web", avatar: "icons/avatar-gemini.png",
       color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
     }),
     gemini_web_2: Object.freeze({
-      name: "Gemini Web 2", shortName: "Gemini Web 2", readonly: true, avatar: "icons/avatar-gemini.png",
+      name: "Gemini Web 2", shortName: "Gemini Web 2", avatar: "icons/avatar-gemini.png",
       color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
     }),
     copilot_web: Object.freeze({

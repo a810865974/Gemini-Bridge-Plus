@@ -18,6 +18,7 @@ _REVISION = 0
 _SUBSCRIBERS: list[Callable[[dict[str, Any]], None]] = []
 
 IdentityStatus = Literal["confirmed", "pending", "unknown"]
+_UNKNOWN_CARD_IDLE_SECONDS = 600.0
 
 
 @dataclass
@@ -27,6 +28,7 @@ class _Turn:
     card_rids: set[str] = field(default_factory=set)
     past_rids: dict[str, str] = field(default_factory=dict)
     card_claimed: bool = False
+    card_last_active_at: float = 0.0
     card_seq: int | None = None
     card_tab: str = ""
     tid: str = ""
@@ -120,6 +122,9 @@ def reset_turn_epoch_state(*, clear_snapshots: bool = False) -> None:
         if clear_snapshots:
             _STATES_BY_CHAT.clear()
             _ACTIVE_CHAT_KEY = ""
+        else:
+            for cid, snap in list(_STATES_BY_CHAT.items()):
+                _STATES_BY_CHAT[cid] = {**snap, "sceneHints": ()}
         _REVISION += 1
 
 
@@ -131,13 +136,31 @@ def _phase(cid: str, generating: bool, consent: bool) -> str:
     return "idle" if cid else "unknown"
 
 
-def _observe_card(turn: _Turn, status: str, rid: str, prompt: str, seq: int | None, tab: str) -> str:
+def _rotate_card(turn: _Turn, *, now_ts: float = 0.0) -> str:
+    turn.past_rids.update(dict.fromkeys(turn.card_rids, turn.card_id))
+    turn.card_rids.clear()
+    turn.card_claimed = False
+    turn.card_prompt = ""
+    turn.card_id = "ops_" + uuid.uuid4().hex
+    turn.card_last_active_at = now_ts
+    return turn.card_id
+
+
+def _observe_card(
+    turn: _Turn, status: str, rid: str, prompt: str, seq: int | None, tab: str, *, now_ts: float = 0.0,
+) -> str:
     """Called under _LOCK. A pending submission owns its first RID, even after a DOM redraw."""
     from .gemini_chat_probe import permission_choice
 
     if not turn.card_id:
         turn.card_id = "ops_" + uuid.uuid4().hex
-    if status == "unknown" or rid in turn.past_rids:
+    changed = bool(prompt and turn.card_prompt and prompt != turn.card_prompt)
+    if status == "unknown":
+        if changed and (turn.card_rids or turn.card_claimed) and not permission_choice(prompt):
+            _rotate_card(turn, now_ts=now_ts)
+            turn.card_prompt = prompt
+        return turn.card_id
+    if rid in turn.past_rids:
         return turn.card_id
     if prompt and permission_choice(prompt):
         if rid:
@@ -147,7 +170,6 @@ def _observe_card(turn: _Turn, status: str, rid: str, prompt: str, seq: int | No
         return turn.card_id
     comparable = tab == turn.card_tab and seq is not None and turn.card_seq is not None
     advanced = comparable and seq > turn.card_seq
-    changed = bool(prompt and turn.card_prompt and prompt != turn.card_prompt)
     fresh = bool(rid and rid not in turn.card_rids)
     if comparable and seq < turn.card_seq:
         return turn.card_id
@@ -157,11 +179,7 @@ def _observe_card(turn: _Turn, status: str, rid: str, prompt: str, seq: int | No
         fresh and (advanced or changed or not comparable)
     )
     if boundary and (turn.card_rids or (status == "pending" and turn.card_claimed and turn.card_prompt)):
-        turn.past_rids.update(dict.fromkeys(turn.card_rids, turn.card_id))
-        turn.card_claimed = False
-        turn.card_rids.clear()
-        turn.card_id = "ops_" + uuid.uuid4().hex
-        turn.card_prompt = ""
+        _rotate_card(turn, now_ts=now_ts)
     if rid:
         turn.card_rids.add(rid)
     if prompt:
@@ -171,28 +189,49 @@ def _observe_card(turn: _Turn, status: str, rid: str, prompt: str, seq: int | No
     return turn.card_id
 
 
-def execution_card(chat_id: str, rid: str = "", *, preferred: str = "", captured: str = "") -> str:
+def execution_card(
+    chat_id: str, rid: str = "", *, preferred: str = "", captured: str = "",
+    now: float | None = None, unknown_fallback: bool = False,
+) -> str:
     """Claim one owner under the observation lock, restoring persisted RID mappings on cold start."""
     if not chat_id:
         return ""
     with _LOCK:
         turn = _TURNS.setdefault(chat_id, _Turn())
+        ref_now = time.time() if now is None else float(now)
         if captured and turn.card_id and captured != turn.card_id:
             return preferred or captured
         if rid in turn.past_rids:
             return turn.past_rids[rid]
+        if unknown_fallback and not rid and not preferred and turn.card_id:
+            settled = bool(turn.card_rids) and turn.card_rids.issubset(turn.settled_rids) and not turn.has_live_activity
+            idle = (
+                turn.card_claimed and turn.card_last_active_at > 0
+                and ref_now - turn.card_last_active_at > _UNKNOWN_CARD_IDLE_SECONDS
+            )
+            if settled or idle:
+                _rotate_card(turn, now_ts=ref_now)
+                turn.card_claimed = True
+                snap = _STATES_BY_CHAT.get(chat_id)
+                if snap is not None:
+                    snap = {**snap, "cardId": turn.card_id, "sceneHints": ()}
+                    if snap.get("identityStatus") == "unknown":
+                        snap.update(turnPrompt="", turnTitle="")
+                    _STATES_BY_CHAT[chat_id] = snap
+                return turn.card_id
         if rid and rid not in turn.card_rids and (turn.card_rids or turn.identity_status == "pending"):
             # Explicit out-of-band calls must not replace an observed submission.
             if chat_id in _STATES_BY_CHAT:
                 return preferred or "ops_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{chat_id}/{rid}").hex
-            _observe_card(turn, "confirmed", rid, "", None, "")
+            _observe_card(turn, "confirmed", rid, "", None, "", now_ts=ref_now)
         if not turn.card_claimed and (preferred or captured):
             turn.card_id = preferred or captured
             snap = _STATES_BY_CHAT.get(chat_id)
             if snap and snap.get("cardId") != turn.card_id:
                 _STATES_BY_CHAT[chat_id] = {**snap, "cardId": turn.card_id}
+        turn.card_last_active_at = ref_now
         turn.card_claimed = True
-        return _observe_card(turn, "confirmed" if rid else "unknown", rid, "", None, "")
+        return _observe_card(turn, "confirmed" if rid else "unknown", rid, "", None, "", now_ts=ref_now)
 
 
 def _resolve_obs_status(
@@ -417,12 +456,65 @@ def _apply_chat_observation(
     )
 
 
+def _settle_switched_active_chat(
+    cid: str, activate: bool, events: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """Settle prior active chat and clear its sceneHints when switching chats."""
+    active = _STATES_BY_CHAT.get(_ACTIVE_CHAT_KEY)
+    if not (activate and active and _ACTIVE_CHAT_KEY and _ACTIVE_CHAT_KEY != cid):
+        return
+    prev_turn = _TURNS.get(_ACTIVE_CHAT_KEY)
+    prev_edge = _SYNC_EDGES.pop(_ACTIVE_CHAT_KEY, None)
+    active_tid = str(active.get("turnId") or "")
+    if (
+        active_tid
+        and (prev_turn is None or active_tid not in prev_turn.settled_rids)
+        and ((prev_turn and prev_turn.has_live_activity) or (prev_edge and prev_edge.armed))
+    ):
+        if prev_turn is not None:
+            prev_turn.settled_rids.add(active_tid)
+        events.append(("turn_settled", active))
+    if prev_turn is not None:
+        prev_turn.has_live_activity = False
+    _STATES_BY_CHAT[_ACTIVE_CHAT_KEY] = {**active, "sceneHints": ()}
+
+
+def _resolve_scene_hints(
+    *,
+    resolved_status: str,
+    ready: bool,
+    scene_hints: tuple[str, ...] | list[str] | None,
+    turn_prompt: str,
+    raw_prompt: str,
+    source: str,
+    same_turn: bool,
+    old: dict[str, Any],
+) -> tuple[str, ...]:
+    """Resolve turn sceneHints with strict None-vs-() semantics and zero stale leakage."""
+    from .gemini_chat_probe import permission_choice
+    from .multi_engine.scene_prompts import match_turn_scenes
+
+    if resolved_status != "confirmed" or ready:
+        return ()
+    if scene_hints is not None:
+        return tuple(sorted({str(h).strip() for h in scene_hints if str(h).strip()}))
+    raw_text = str(turn_prompt or "").strip()
+    is_perm = bool(raw_prompt and permission_choice(raw_prompt))
+    if source != "uia" and raw_text and not is_perm:
+        return match_turn_scenes(raw_text)
+    if same_turn and (not raw_prompt or is_perm):
+        prev = old.get("sceneHints")
+        return tuple(prev) if isinstance(prev, (tuple, list)) else ()
+    return ()
+
+
 def publish_observation(
     chat_id: str = "", chat_title: str = "", url: str = "", *,
     turn_id: str = "", turn_prompt: str = "", is_generating: bool = False,
     awaiting_consent: bool = False,
     dom_turn_seq: int | None = None, tab_instance_id: str = "",
     identity_status: str = "",
+    scene_hints: tuple[str, ...] | list[str] | None = None,
     source: Literal["uia", "manual"] = "manual",
     observed_at: float | None = None, expected_revision: int | None = None,
     activate: bool = True, now: float | None = None,
@@ -452,26 +544,13 @@ def publish_observation(
             return None
 
         events: list[tuple[str, dict[str, Any]]] = []
-        active = _STATES_BY_CHAT.get(_ACTIVE_CHAT_KEY)
-        if activate and active and _ACTIVE_CHAT_KEY and _ACTIVE_CHAT_KEY != cid:
-            prev_turn = _TURNS.get(_ACTIVE_CHAT_KEY)
-            prev_edge = _SYNC_EDGES.pop(_ACTIVE_CHAT_KEY, None)
-            active_tid = str(active.get("turnId") or "")
-            if (
-                active_tid
-                and (prev_turn is None or active_tid not in prev_turn.settled_rids)
-                and ((prev_turn and prev_turn.has_live_activity) or (prev_edge and prev_edge.armed))
-            ):
-                if prev_turn is not None:
-                    prev_turn.settled_rids.add(active_tid)
-                events.append(("turn_settled", active))
-            if prev_turn is not None:
-                prev_turn.has_live_activity = False
+        _settle_switched_active_chat(cid, activate, events)
 
-        emit_sub = emit_confirmed = ready = False
+        emit_sub = emit_confirmed = ready = same_turn = False
         sub_seq = 0
         if cid:
             turn = _TURNS.setdefault(cid, _Turn())
+            prev_tid, prev_status = turn.tid, turn.identity_status
             tick = time.monotonic() if now is None else float(now)
             if observed_at is not None and now is None:
                 tick -= time.time() - stamp
@@ -485,7 +564,9 @@ def publish_observation(
                 tab == turn.card_tab and seq is not None and turn.card_seq is not None and seq < turn.card_seq
             ):
                 obs_status, resolved_explicit = "unknown", ""
-            card_id = _observe_card(turn, obs_status, resolved_explicit, raw_prompt, seq, tab)
+            card_id = _observe_card(turn, obs_status, resolved_explicit, raw_prompt, seq, tab, now_ts=stamp)
+            if generating or consent:
+                turn.card_last_active_at = stamp
             (
                 tid, resolved_status, prompt, resolved_seq, resolved_tab,
                 pre_events, emit_sub, emit_confirmed, ready,
@@ -495,6 +576,14 @@ def publish_observation(
             )
             events.extend(pre_events)
             sub_seq = turn.submission_seq
+            same_turn = bool(
+                resolved_status == "confirmed"
+                and prev_status == "confirmed"
+                and prev_tid
+                and tid == prev_tid
+                and not emit_sub
+                and not emit_confirmed
+            )
         else:
             tid = explicit
             resolved_status = "confirmed" if explicit else "unknown"
@@ -502,6 +591,16 @@ def publish_observation(
             resolved_seq = seq
             resolved_tab = tab
 
+        resolved_hints = _resolve_scene_hints(
+            resolved_status=resolved_status,
+            ready=ready,
+            scene_hints=scene_hints,
+            turn_prompt=turn_prompt,
+            raw_prompt=raw_prompt,
+            source=source,
+            same_turn=same_turn,
+            old=old,
+        )
         _REVISION += 1
         snapshot = {
             "chatId": cid,
@@ -513,6 +612,7 @@ def publish_observation(
             "submissionSeq": sub_seq,
             "turnPrompt": prompt,
             "turnTitle": summarize_turn_prompt(prompt),
+            "sceneHints": resolved_hints,
             "domTurnSeq": resolved_seq,
             "tabInstanceId": resolved_tab,
             "isGenerating": generating,
@@ -566,6 +666,7 @@ def notify_turn_tool_start(
             if explicit == turn.tid and turn.identity_status == "confirmed":
                 if snap is None or snap.get("identityStatus") == "confirmed":
                     return turn.tid
+            changed_tid = explicit != turn.tid
             turn.tid = explicit
             turn.identity_status = "confirmed"
             turn.submission_confirmed = True
@@ -580,6 +681,7 @@ def notify_turn_tool_start(
                     "identityStatus": "confirmed",
                     "turnPrompt": next_prompt,
                     "turnTitle": summarize_turn_prompt(next_prompt),
+                    "sceneHints": () if changed_tid else tuple(snap.get("sceneHints") or ()),
                     "revision": _REVISION,
                 }
             return turn.tid

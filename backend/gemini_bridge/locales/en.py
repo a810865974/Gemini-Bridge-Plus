@@ -19,6 +19,7 @@ MESSAGES = {
     "activity.session_changed": "Session permissions changed. Submit a new request.",
     "activity.similar_command": "similar commands ({prefix})",
     "activity.status.approved": "Approved",
+    "activity.status.blocked": "Reminder",
     "activity.status.cancelled": "Cancelled",
     "activity.status.denied": "Denied",
     "activity.status.expired": "Expired",

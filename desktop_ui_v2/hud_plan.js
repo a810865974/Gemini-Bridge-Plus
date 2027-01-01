@@ -108,10 +108,39 @@
       const plansPane = document.getElementById("hud-pane-plans");
       if (opsPane) opsPane.classList.toggle("active", pState.activeTab === "ops");
       if (plansPane) plansPane.classList.toggle("active", pState.activeTab === "plans");
+      syncWaitingBanner();
+    }
+
+    function resolveWaitingPlanTitle(waitingId) {
+      const sum = pState.planSummary;
+      const fromSummary = Array.isArray(sum?.pendingPlans)
+        ? sum.pendingPlans.find((p) => p && p.id === waitingId)
+        : null;
+      if (fromSummary?.title) return String(fromSummary.title).trim();
+      const fromList = (pState.plans || []).find((p) => p && p.id === waitingId);
+      return fromList?.title ? String(fromList.title).trim() : "";
+    }
+
+    function syncWaitingBanner() {
+      const waitingId = String(pState.planSummary?.waitingPlanId || "").trim();
+      const banner = document.getElementById("hud-plan-wait-banner");
+      if (!banner) return;
+      const show = Boolean(waitingId && pState.activeTab !== "plans");
+      banner.classList.toggle("hidden", !show);
+      banner.dataset.planId = show ? waitingId : "";
+      if (!show) return;
+      const textEl = document.getElementById("hud-plan-wait-text");
+      if (textEl) {
+        const title = resolveWaitingPlanTitle(waitingId);
+        const label = title ? `等待审批：${title}` : "AI 正在等待规划审批";
+        textEl.textContent = label;
+        textEl.setAttribute("title", label);
+      }
     }
 
     function syncPendingBadge() {
       const sum = pState.planSummary;
+      const waitingId = String(sum?.waitingPlanId || "").trim();
       const pendingCount = Number.isFinite(Number(sum?.pendingCount))
         ? Math.max(0, Number(sum.pendingCount))
         : (Array.isArray(sum?.pendingPlans) ? sum.pendingPlans.length : 0);
@@ -120,13 +149,16 @@
         if (pendingCount > 0) {
           badge.textContent = pendingCount > 99 ? "99+" : String(pendingCount);
           badge.classList.remove("hidden");
-          badge.setAttribute("title", `${pendingCount} 项待审批规划`);
+          badge.classList.toggle("is-waiting", Boolean(waitingId));
+          badge.setAttribute("title", waitingId ? "AI 正在等待规划审批" : `${pendingCount} 项待审批规划`);
         } else {
           badge.textContent = "";
           badge.classList.add("hidden");
+          badge.classList.remove("is-waiting");
           badge.removeAttribute("title");
         }
       }
+      syncWaitingBanner();
     }
 
     async function openPlanDetailWindow(planId) {
@@ -413,6 +445,28 @@
       syncOpsFilterUi();
     }
 
+    async function cancelWaitingPlan(planId, btn) {
+      const id = String(planId || "").trim();
+      if (!id || (btn && btn.disabled)) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await dispatch("plans.cancel_wait", { id });
+        if (res?.ok) {
+          if (pState.planSummary?.waitingPlanId === id) {
+            pState.planSummary = { ...pState.planSummary, waitingPlanId: "" };
+            syncPendingBadge();
+            if (pState.activeTab === "plans") renderPlanList();
+          }
+          toast("已停止等待审批");
+          await afterMutation();
+        } else {
+          toast(res?.error?.message || "停止等待失败", true);
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function bindEvents() {
       syncAnimOffAttr();
       window.addEventListener("storage", (ev) => {
@@ -477,24 +531,7 @@
         }
         const stopBtn = e.target.closest("[data-plan-stop-wait]");
         if (stopBtn) {
-          const planId = String(stopBtn.dataset.planStopWait || "").trim();
-          if (!planId || stopBtn.disabled) return;
-          stopBtn.disabled = true;
-          try {
-            const res = await dispatch("plans.cancel_wait", { id: planId });
-            if (res?.ok) {
-              if (pState.planSummary?.waitingPlanId === planId) {
-                pState.planSummary = { ...pState.planSummary, waitingPlanId: "" };
-                renderPlanList();
-              }
-              toast("已停止等待审批");
-              await afterMutation();
-            } else {
-              toast(res?.error?.message || "停止等待失败", true);
-            }
-          } finally {
-            stopBtn.disabled = false;
-          }
+          await cancelWaitingPlan(stopBtn.dataset.planStopWait, stopBtn);
           return;
         }
         const detailBtn = e.target.closest("[data-plan-detail]");
@@ -520,6 +557,17 @@
           const ok = await window.GBUiCommon.copyText(prompt);
           toast(ok ? "已复制续做提示词" : "复制失败", !ok);
         }
+      });
+
+      const waitOpenBtn = document.getElementById("hud-plan-wait-open");
+      waitOpenBtn?.addEventListener("click", () => {
+        const pid = String(pState.planSummary?.waitingPlanId || "").trim();
+        if (pid) openPlanDetailWindow(pid).catch(() => {});
+      });
+      const waitStopBtn = document.getElementById("hud-plan-wait-stop");
+      waitStopBtn?.addEventListener("click", () => {
+        const pid = String(pState.planSummary?.waitingPlanId || "").trim();
+        if (pid) cancelWaitingPlan(pid, waitStopBtn).catch(() => {});
       });
 
       syncPlanModeUi(pState.planMode);

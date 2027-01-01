@@ -138,12 +138,25 @@ class EditorProbeSnapshot:
 @dataclass
 class _ChatTurnState:
     consumed: bool = False
-    injected_while_pending_send: bool = False
     last_turn_id: str = ""
     last_dom_seq: int | None = None
     last_tab_id: str = ""
-    last_submission_seq: int = 0
-    saw_draft: bool = False
+    last_submission_seq: int | None = None
+    draft_while_idle: bool = False
+
+
+def _seed_turn_baseline(st: _ChatTurnState, snapshot: EditorProbeSnapshot) -> None:
+    sub_seq = max(0, int(snapshot.submission_seq or 0))
+    if st.last_submission_seq is None or sub_seq > 0:
+        st.last_submission_seq = sub_seq
+    if snapshot.dom_turn_seq is not None:
+        st.last_dom_seq = snapshot.dom_turn_seq
+    tab = str(snapshot.tab_instance_id or "").strip()
+    if tab:
+        st.last_tab_id = tab
+    tid = str(snapshot.turn_id or "").strip()
+    if tid:
+        st.last_turn_id = tid
 
 
 class AutoMentionStateMachine:
@@ -236,8 +249,7 @@ class AutoMentionStateMachine:
                 st = self._turn_states.get(key)
                 if st is not None:
                     st.consumed = False
-                    st.injected_while_pending_send = False
-                    st.saw_draft = False
+                    st.draft_while_idle = False
             if key == "/app":
                 self._ephemeral_app_active = True
                 return True
@@ -300,17 +312,23 @@ class AutoMentionStateMachine:
             st = self._turn_states.get(key) if key else None
             if st is not None:
                 st.consumed = False
-                st.injected_while_pending_send = False
 
-    def mark_manual_mention(self, chat_key: str | None, *, now: float | None = None) -> None:
+    def mark_manual_mention(
+        self,
+        chat_key: str | None,
+        *,
+        snapshot: EditorProbeSnapshot | None = None,
+        now: float | None = None,
+    ) -> None:
         key = normalize_chat_key(chat_key) or self.current_chat_key
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
             if key:
                 st = self._turn_states.setdefault(key, _ChatTurnState())
                 st.consumed = True
-                st.injected_while_pending_send = False
-                st.saw_draft = False
+                st.draft_while_idle = False
+                if snapshot is not None:
+                    _seed_turn_baseline(st, snapshot)
             self._last_inject_ts = ts
 
     def evaluate(
@@ -341,32 +359,60 @@ class AutoMentionStateMachine:
                     need_save = True
 
             st = self._turn_states.setdefault(chat_key, _ChatTurnState()) if chat_key else None
-            pending_send_inject = False
             if st is not None:
                 sub_seq = max(0, int(snapshot.submission_seq or 0))
                 seq = snapshot.dom_turn_seq
                 tab = str(snapshot.tab_instance_id or "").strip()
                 tid = str(snapshot.turn_id or "").strip()
                 same_tab = not (tab and st.last_tab_id and tab != st.last_tab_id)
-                has_sub_tracking = bool(sub_seq > 0 or st.last_submission_seq > 0)
-                sub_advanced = bool(sub_seq > 0 and sub_seq > st.last_submission_seq)
-                seq_advanced = bool(same_tab and seq is not None and st.last_dom_seq is not None and seq > st.last_dom_seq)
+                if not same_tab:
+                    # Page reload / tab switch resets client-side submission_seq & dom_turn_seq baselines.
+                    st.last_submission_seq = None
+                    st.last_dom_seq = None
+
+                has_sub_tracking = bool(sub_seq > 0 or (st.last_submission_seq or 0) > 0)
+                has_dom_or_tid = bool(
+                    seq is not None or st.last_dom_seq is not None or tid or st.last_turn_id
+                )
+
+                turn_advanced = False
                 if has_sub_tracking:
-                    # Once valid submission_seq tracking is active, consume only its advancement.
-                    turn_advanced = sub_advanced
-                else:
+                    # Tier 1: submission_seq authoritative tracking (require established baseline).
+                    turn_advanced = bool(
+                        st.last_submission_seq is not None
+                        and sub_seq > 0
+                        and sub_seq > st.last_submission_seq
+                    )
+                    st.draft_while_idle = False
+                elif has_dom_or_tid:
+                    # Tier 2: dom_turn_seq / turn_id authoritative tracking without editor heuristics.
+                    seq_advanced = bool(
+                        same_tab and seq is not None and st.last_dom_seq is not None and seq > st.last_dom_seq
+                    )
                     tid_advanced = bool(tid and st.last_turn_id and tid != st.last_turn_id)
                     turn_advanced = bool(seq_advanced or tid_advanced)
+                    st.draft_while_idle = False
+                else:
+                    # Tier 3: pure UIA fallback when no client_state turn identity exists.
+                    if snapshot.editor_found and not snapshot.editor_blank:
+                        if snapshot.is_generating:
+                            st.draft_while_idle = False
+                        elif not _is_mention_prefix_fragment(snapshot.editor_text, self.prefix):
+                            st.draft_while_idle = True
+                    elif snapshot.editor_found and snapshot.editor_blank:
+                        if st.draft_while_idle and snapshot.is_generating:
+                            turn_advanced = True
+                        st.draft_while_idle = False
+
                 if turn_advanced:
-                    if st.injected_while_pending_send and not st.saw_draft:
-                        st.injected_while_pending_send = False
-                    else:
-                        st.consumed = False
-                        st.injected_while_pending_send = False
-                        st.saw_draft = False
+                    st.consumed = False
+                    st.draft_while_idle = False
                     if not tid:
                         st.last_turn_id = ""
-                if sub_seq > 0:
+
+                if st.last_submission_seq is None:
+                    st.last_submission_seq = sub_seq
+                elif sub_seq > 0:
                     st.last_submission_seq = sub_seq
                 if seq is not None:
                     st.last_dom_seq = seq
@@ -374,17 +420,6 @@ class AutoMentionStateMachine:
                     st.last_tab_id = tab
                 if tid:
                     st.last_turn_id = tid
-
-                if snapshot.editor_found and not snapshot.editor_blank:
-                    if not _is_mention_prefix_fragment(snapshot.editor_text, self.prefix):
-                        st.saw_draft = True
-                elif snapshot.editor_found and snapshot.editor_blank:
-                    if st.saw_draft and snapshot.is_generating:
-                        st.consumed = False
-                        st.saw_draft = False
-                        pending_send_inject = True
-                    elif st.saw_draft and not snapshot.is_generating:
-                        st.saw_draft = False
 
             should_inject = (
                 self.enabled and bool(chat_key) and st is not None and not st.consumed
@@ -396,8 +431,7 @@ class AutoMentionStateMachine:
             if should_inject and st is not None:
                 self._last_inject_ts = ts
                 st.consumed = True
-                st.injected_while_pending_send = pending_send_inject
-                st.saw_draft = False
+                st.draft_while_idle = False
         if need_save:
             self.save()
         return should_inject
@@ -573,7 +607,7 @@ def probe_gemini_editor_uia(
             has_mention = text_has_mention(editor_text, connector_name)
             client_snap = gemini_client_state.get_chat_snapshot(chat_key[5:]) if chat_key.startswith("/app/") else None
             is_generating = False
-            if win_fg and doc_el.value and (editor_blank or not editor_focused):
+            if win_fg and doc_el.value:
                 is_generating = _editor_is_generating(chat_key, ctypes, uia, doc_el, _vt, _release, _bstr_prop)
 
             return EditorProbeSnapshot(
@@ -729,16 +763,18 @@ class AutoMentionWatcher:
         self._notify_ui_state(force=True)
         if now_active and target_hwnd and (not snap.editor_found or (snap.editor_blank and not snap.has_mention)):
             if trigger_manual_mention(target_hwnd, self.state.prefix, require_blank=True):
-                self.state.mark_manual_mention(chat_key)
+                self.state.mark_manual_mention(chat_key, snapshot=snap)
         return now_active
 
     def manual_mention(self) -> bool:
         target_hwnd = self._resolve_target_hwnd()
         if not target_hwnd:
             return False
+        snap = probe_gemini_editor_uia(target_hwnd, connector_name=self.state.prefix)
+        chat_key = snap.chat_key or self.state.current_chat_key
         ok = trigger_manual_mention(target_hwnd, self.state.prefix)
         if ok:
-            self.state.mark_manual_mention(self.state.current_chat_key)
+            self.state.mark_manual_mention(chat_key, snapshot=snap)
         return ok
 
     def _loop(self, stop_ev: threading.Event) -> None:

@@ -19,6 +19,7 @@ MESSAGES = {
     "activity.session_changed": "会话权限已更新，请重新发起请求。",
     "activity.similar_command": "同类命令 {prefix}",
     "activity.status.approved": "已批准",
+    "activity.status.blocked": "流程提醒",
     "activity.status.cancelled": "已取消",
     "activity.status.denied": "已拒绝",
     "activity.status.expired": "已过期",

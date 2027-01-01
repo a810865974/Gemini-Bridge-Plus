@@ -35,7 +35,7 @@ If <LOCAL_FACTS>.prompt_truncated is true, the system intentionally sampled head
 Check for:
 1. Factual checklist: missing_target_or_anchor, new_vs_existing_mismatch, over_broad_scope, session_reuse_risk.
 2. One-way cost-saving audit:
-   - Routine readonly review/recon/Q&A -> offload to 0-quota web: recommended_engine="gemini_web".
+   - Routine readonly review/recon/Q&A, or routine medium-difficulty edits (<=11 turns) -> offload to 0-quota web: recommended_engine="gemini_web".
    - Clear spec, mechanical edit, or utility script -> Host edits directly: recommended_engine="gemini_direct" (put write+review split in split_advice if helpful).
    - All quota_facts values (codex5h, codex7d, agy5h, agy7d) are REMAINING % (100 = full headroom, 0 = exhausted; NEVER interpret high % as high usage). Severe low quota (codex5h < 15% remaining and agy5h >= 30% remaining -> "agy"; or reverse -> "codex").
    - Respect enabled_engines in <LOCAL_FACTS>: NEVER recommend an engine whose enabled_engines value is false.

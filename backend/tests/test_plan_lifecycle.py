@@ -70,6 +70,7 @@ class TestPlanLifecycle(unittest.TestCase):
             commit_mode="auto_end",
             review_timing="per_step",
             submit=True,
+            wait_sec=0,
             project="p1",
         )["plan"]
         self.assertEqual(created["status"], "pending_approval")
@@ -78,7 +79,7 @@ class TestPlanLifecycle(unittest.TestCase):
 
         # Repeated submit=True on pending_approval with no changes -> zero DB write (revision & updated_at unchanged)
         time.sleep(0.02)
-        same_pending = tools["plan_upsert"](plan_id=created["id"], submit=True, project="p1")["plan"]
+        same_pending = tools["plan_upsert"](plan_id=created["id"], submit=True, wait_sec=0, project="p1")["plan"]
         self.assertEqual(same_pending["status"], "pending_approval")
         self.assertEqual(same_pending["revision"], rev0)
         self.assertEqual(same_pending["updated_at"], upd0)
@@ -103,6 +104,40 @@ class TestPlanLifecycle(unittest.TestCase):
         self.assertEqual(again["updated_at"], act_upd)
         self.assertEqual(again["difficulty"], "high")
         self.assertEqual(again["commit_mode"], "auto_end")
+
+    def test_submit_defaults_to_wait_and_returns_poll_or_cancel_hints(self) -> None:
+        tools = self._plan_tools("p1")
+        with patch.object(plan_gate, "DEFAULT_SUBMIT_WAIT_SEC", 1):
+            res = tools["plan_upsert"](title="Default Wait Plan", reuse_checked=True, submit=True, project="p1")
+        self.assertTrue(res["waiting"])
+        pid = res["plan"]["id"]
+        self.assertIn(f'plan_upsert(plan_id="{pid}"', res.get("hint") or "")
+
+        th = threading.Thread(
+            target=lambda: (time.sleep(0.15), plan_gate.cancel_plan_wait(pid)),
+            daemon=True,
+        )
+        th.start()
+        cancelled = tools["plan_upsert"](plan_id=pid, wait_sec=3, project="p1")
+        th.join(timeout=2)
+        self.assertFalse(cancelled["waiting"])
+        self.assertTrue(cancelled.get("waitingCancelled"))
+        self.assertIn("停止等待审批", cancelled.get("hint") or "")
+
+        # Concurrent wait replacement marks older waiter as superseded (NOT waitingCancelled).
+        holder: dict = {}
+        t_old = threading.Thread(
+            target=lambda: holder.__setitem__("old", tools["plan_upsert"](plan_id=pid, wait_sec=3, project="p1")),
+            daemon=True,
+        )
+        t_old.start()
+        time.sleep(0.15)
+        new_res = tools["plan_upsert"](plan_id=pid, wait_sec=1, project="p1")
+        t_old.join(timeout=2)
+        self.assertTrue(new_res["waiting"])
+        self.assertFalse(holder["old"].get("waitingCancelled"))
+        self.assertTrue(holder["old"].get("waitingSuperseded"))
+        self.assertNotIn("停止等待审批", holder["old"].get("hint") or "")
 
     def test_approval_spec_demotes_active_on_policy_field_drift(self) -> None:
         p = plan_store.upsert_plan(

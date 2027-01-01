@@ -498,6 +498,7 @@ async def _sync_host_chat_impl(
             port, chat_url, _run_in_tab, cfg=cfg, timeout_s=min(10.0, effective_timeout),
         )
     except Exception as exc:
+        logger.warning("host chat sync failed for %s: %s: %s", chat_id, type(exc).__name__, exc)
         err_msg = str(exc) if isinstance(exc, TimeoutError) and str(exc) in _WAIT_ERR_CODES else type(exc).__name__
         return {"ok": False, "reason": err_msg, "chat_id": chat_id}
 

@@ -7,9 +7,11 @@ import asyncio
 import math
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from ..effective_policy import EffectivePolicy, effective_scout_modes, resolve_effective_policy
+from .scene_prompts import REVIEW_SOP_SCENE_PROMPT, ROUNDTABLE_SCENE_PROMPT
 
 REVIEW_CHECKLIST_ITEMS = "死代码、重复逻辑/调用、不合理限制、多余过程/过度实现"
 HOST_SELF_AUDIT_HINT = "[自审] 交稿前确认自检全绿，逐文件通读全部 diff 与新建源码，核对调用链上下游、高频短路、死代码、重复逻辑/调用、不合理限制及过度实现。"
@@ -36,12 +38,23 @@ TURN_DISPATCH_REMINDER = (
     "[REMINDER] 识别到任务(含宿主只读/方案确认)文末必附引用块，仅纯聊天问答省略（每项一行，6全角空格分隔，无·/冒号/理由/额度）："
     "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核/小模型复核/无审核（去_web、Copilot省deep；涉及小模型侦察复核时须标明小模型复核或<外审>+小模型复核；凡含方案规划或询问要不要改时，必另起行列拟执行项，禁只写本轮调研，禁写待定，执行后对齐实测）"
 )
+ROUTE_OFF_LINE = (
+    "[ROUTE] 新任务独立分级，历史点名不继承：低难宿主直做；中难预计≤11轮优先分身(gemini_web)；"
+    "高难或超分身能力按授权选Codex/AGY，本轮显式指定优先。"
+)
+ACTIVE_PLAN_LOCK_LINE = (
+    "[PLAN_LOCK] 批准安排优先于默认路由，按锁定执行方与范围施工；变更须先 plan_upsert 重审，缺核验不得结单。"
+)
+PENDING_PLAN_RULE_LINE = "[PLAN_PENDING] 审批前仅只读调查，需求变化同步 plan_upsert，禁止提前写码。"
 
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, Any] = OrderedDict()
+_SEEN_SCENE_SLOTS: OrderedDict[tuple[str, str], bool] = OrderedDict()
+_SEEN_UNKNOWN_REMINDERS: OrderedDict[tuple[str, Any], float] = OrderedDict()
 _SEEN_SELF_AUDIT_KEYS: OrderedDict[str, tuple[bool, str]] = OrderedDict()
 _SEEN_PILOT_GUARD_VALUES: OrderedDict[str, str] = OrderedDict()
 _SEEN_REMINDER_MAX = 256
+_UNKNOWN_TURN_SUPPRESS_SEC = 15.0
 _HOST_QUOTA_REFRESH_LOCK = threading.Lock()
 _HOST_QUOTA_REFRESH_INFLIGHT: set[str] = set()
 _HOST_QUOTA_REFRESH_HOOK: Callable[[Path], Any] | None = None
@@ -167,8 +180,97 @@ def _claim_turn_slot(
 def reset_turn_reminder_cache() -> None:
     with _SEEN_REMINDER_LOCK:
         _SEEN_REMINDER_KEYS.clear()
+        _SEEN_SCENE_SLOTS.clear()
+        _SEEN_UNKNOWN_REMINDERS.clear()
         _SEEN_SELF_AUDIT_KEYS.clear()
         _SEEN_PILOT_GUARD_VALUES.clear()
+
+
+def _get_plan_mode(state_dir: Path | None) -> str:
+    if state_dir is None:
+        return "off"
+    try:
+        from ..plan_gate import get_plan_mode
+        return str(get_plan_mode(state_dir) or "off").strip().lower() or "off"
+    except Exception:
+        return "off"
+
+
+def _claim_scene_slot(turn_key: str, slot: str, *, max_entries: int | None = None) -> bool:
+    if not turn_key or not slot:
+        return False
+    cap = _SEEN_REMINDER_MAX if max_entries is None else max(1, int(max_entries))
+    skey = (turn_key, slot)
+    with _SEEN_REMINDER_LOCK:
+        if skey in _SEEN_SCENE_SLOTS:
+            _SEEN_SCENE_SLOTS.move_to_end(skey)
+            return False
+        _SEEN_SCENE_SLOTS[skey] = True
+        while len(_SEEN_SCENE_SLOTS) > cap:
+            _SEEN_SCENE_SLOTS.popitem(last=False)
+    return True
+
+
+def _claim_unknown_turn_slot(session_token: str, fp: Any, *, max_entries: int | None = None) -> bool:
+    cap = _SEEN_REMINDER_MAX if max_entries is None else max(1, int(max_entries))
+    ttl, now, ukey = max(0.0, float(_UNKNOWN_TURN_SUPPRESS_SEC)), time.monotonic(), (session_token, fp)
+    with _SEEN_REMINDER_LOCK:
+        prev = _SEEN_UNKNOWN_REMINDERS.get(ukey)
+        if prev is not None and ttl > 0.0 and (now - prev) < ttl:
+            _SEEN_UNKNOWN_REMINDERS.move_to_end(ukey)
+            return False
+        _SEEN_UNKNOWN_REMINDERS[ukey] = now
+        _SEEN_UNKNOWN_REMINDERS.move_to_end(ukey)
+        while len(_SEEN_UNKNOWN_REMINDERS) > cap:
+            _SEEN_UNKNOWN_REMINDERS.popitem(last=False)
+    return True
+
+
+def _parse_turn_key(turn_key: str) -> tuple[str, str]:
+    raw = str(turn_key or "").strip()
+    if raw.startswith("turn:"):
+        parts = raw.split(":")
+        if len(parts) >= 4:
+            return parts[2].strip(), ":".join(parts[3:]).strip()
+        if len(parts) == 3:
+            return parts[1].strip(), parts[2].strip()
+    return "", raw
+
+
+def _read_verified_scene_hints(turn_key: str, *, session: Any = None) -> tuple[str, ...]:
+    key_cid, key_tid = _parse_turn_key(turn_key)
+    if not key_tid:
+        return ()
+    sess_path = str(session.get("path") or "").strip() if isinstance(session, dict) else ""
+    try:
+        from ..gemini_chat_probe import parse_gemini_chat_url, peek_cached_gemini_chat
+        sess_cid = parse_gemini_chat_url(sess_path) if sess_path else ""
+        cached = peek_cached_gemini_chat(max_age=5.0)
+        if not isinstance(cached, dict) or str(cached.get("identityStatus") or "").strip().lower() != "confirmed":
+            return ()
+        if not (bool(cached.get("isGenerating")) or bool(cached.get("awaitingConsent"))):
+            return ()
+        snap_cid, snap_tid = str(cached.get("chatId") or "").strip(), str(cached.get("turnId") or "").strip()
+        if not snap_tid or snap_tid != key_tid or (key_cid and snap_cid != key_cid) or (sess_cid and snap_cid != sess_cid):
+            return ()
+        return tuple(str(h).strip().lower() for h in (cached.get("sceneHints") or ()) if str(h).strip())
+    except Exception:
+        return ()
+
+
+def _active_plan_needs_ext_review(plan: dict[str, Any] | None) -> bool:
+    if not isinstance(plan, dict) or not plan.get("id") or str(plan.get("status") or "").strip().lower() != "active":
+        return False
+    cv = int(plan.get("change_version") or 0)
+    if cv <= 0:
+        return False
+    try:
+        from ..plan_policy import resolve_effective_reviews
+        req_ext = resolve_effective_reviews(plan).get("required_ext_engines") or []
+        stamps = plan.get("ext_review_stamps") or {}
+        return bool(req_ext) and any(int(stamps.get(eng) or 0) != cv for eng in req_ext)
+    except Exception:
+        return False
 
 
 def build_host_self_audit_hint(state_dir: Path | None, *, modes=None) -> str:
@@ -277,17 +379,20 @@ def policy_fingerprint(
     active_plan: dict[str, Any] | None = None,
     pending_plan: dict[str, Any] | None = None,
     project_id: str = "",
+    plan_mode: str | None = None,
 ) -> tuple[Any, ...]:
     """Write-side Scout audit changes have their own deduplication slot."""
     policy = cfg if isinstance(cfg, EffectivePolicy) else resolve_effective_policy(state_dir, cfg=cfg)
     plan = active_plan if active_plan is not None else _active_plan_for_prompt(state_dir, project_id=project_id)
     pending = pending_plan if pending_plan is not None else _pending_plan_for_prompt(state_dir, project_id=project_id)
+    pm = str(plan_mode).strip().lower() if plan_mode is not None else _get_plan_mode(state_dir)
     base = (
         policy.collab_mode, policy.collab_plugin_enabled,
         policy.codex_enabled, policy.codex_auto_call, policy.agy_enabled, policy.agy_auto_call,
         policy.gemini_web_enabled, policy.copilot_web_enabled,
         policy.review_mode, policy.cw_review_mode, policy.git_auto_commit,
         policy.scout_plugin_enabled, policy.scout_read_mode,
+        pm,
     )
     pfp = _active_plan_fp(plan)
     ppfp = _pending_plan_fp(pending)
@@ -342,14 +447,29 @@ def build_turn_dispatch_reminder(
     if state_dir is None:
         return TURN_DISPATCH_REMINDER, None
     policy = policy or resolve_effective_policy(state_dir)
+    plan_mode = _get_plan_mode(state_dir)
     active_plan = _active_plan_for_prompt(state_dir, project_id=project_id)
     pending_plan = _pending_plan_for_prompt(state_dir, project_id=project_id)
     plan_line = build_active_plan_line(active_plan)
     pending_line = build_pending_plan_line(pending_plan)
     scout = SCOUT_READ_HINTS[policy.scout_read_mode]
     policy_line = build_policy_constraint_line(policy, active_plan=active_plan)
-    lines = (TURN_DISPATCH_REMINDER, plan_line, pending_line, scout, policy_line)
-    return "\n".join(filter(None, lines)), policy_fingerprint(policy, active_plan=active_plan, pending_plan=pending_plan)
+    if plan_mode == "off":
+        lines: tuple[str, ...] = (TURN_DISPATCH_REMINDER, ROUTE_OFF_LINE, plan_line, pending_line, scout, policy_line)
+    elif active_plan is not None:
+        lines = (TURN_DISPATCH_REMINDER, plan_line, ACTIVE_PLAN_LOCK_LINE, scout, policy_line)
+    elif pending_plan is not None:
+        lines = (TURN_DISPATCH_REMINDER, pending_line, PENDING_PLAN_RULE_LINE, scout, policy_line)
+    else:
+        no_plan_line = (
+            f"[PLAN_MODE|{plan_mode}] 新任务独立分级（低宿主/中≤11轮分身/高按授权选引擎），"
+            "先只读侦察必要范围，写前须经 plan_upsert(submit=True) 明确文件/执行方/审核方/提交方式，审批激活后执行。"
+        )
+        lines = (TURN_DISPATCH_REMINDER, no_plan_line, scout, policy_line)
+    fp = policy_fingerprint(
+        policy, state_dir, active_plan=active_plan, pending_plan=pending_plan, project_id=project_id, plan_mode=plan_mode,
+    )
+    return "\n".join(filter(None, lines)), fp
 
 
 def format_pilot_guard_watermark(
@@ -483,13 +603,32 @@ def attach_turn_first_call_reminder(
     policy = resolve_effective_policy(state_dir) if state_dir is not None else None
     project_id = str(session.get("project") or "") if isinstance(session, dict) else ""
     reminder_text, fp = build_turn_dispatch_reminder(state_dir, policy=policy, project_id=project_id)
-    if not _claim_turn_slot(_SEEN_REMINDER_KEYS, ("policy", fp), turn_key=key, max_entries=max_entries):
+    if key:
+        policy_claimed = _claim_turn_slot(_SEEN_REMINDER_KEYS, ("policy", fp), turn_key=key, max_entries=max_entries)
+    else:
+        sess_tok = str(session.get("token") or "").strip() if isinstance(session, dict) else ""
+        policy_claimed = _claim_unknown_turn_slot(sess_tok, fp, max_entries=max_entries)
+
+    scene_lines: list[str] = []
+    if key:
+        hints = _read_verified_scene_hints(key, session=session)
+        active_plan = _active_plan_for_prompt(state_dir, project_id=project_id)
+        if "roundtable" in hints and _claim_scene_slot(key, "roundtable", max_entries=max_entries):
+            scene_lines.append(ROUNDTABLE_SCENE_PROMPT)
+        if ("review" in hints or _active_plan_needs_ext_review(active_plan)) and _claim_scene_slot(
+            key, "review", max_entries=max_entries
+        ):
+            scene_lines.append(REVIEW_SOP_SCENE_PROMPT)
+
+    blocks = ([reminder_text] if policy_claimed else []) + scene_lines
+    if not blocks:
         return raw
-    if state_dir is not None:
+    combined_text = "\n".join(blocks)
+    if policy_claimed and state_dir is not None:
         trigger_host_quota_refresh_async(state_dir, trigger="mcp_first_call")
 
     def _next_pilot_guard() -> str:
-        if state_dir is None:
+        if not policy_claimed or state_dir is None:
             return ""
         try:
             wm = build_write_tool_pilot_guard(state_dir, policy=policy)
@@ -501,14 +640,14 @@ def attach_turn_first_call_reminder(
 
     if isinstance(raw, str):
         wm = "" if "[PILOT_GUARD |" in raw else _next_pilot_guard()
-        return f"{raw}\n{reminder_text}\n{wm}" if wm else f"{raw}\n{reminder_text}"
+        return f"{raw}\n{combined_text}\n{wm}" if wm else f"{raw}\n{combined_text}"
     if is_content_list:
         has_wm = any("[PILOT_GUARD |" in item for item in raw if isinstance(item, str))
         wm = "" if has_wm else _next_pilot_guard()
-        block = f"{reminder_text}\n{wm}" if wm else reminder_text
+        block = f"{combined_text}\n{wm}" if wm else combined_text
         return [*raw, block]
     out = dict(raw)
-    out.setdefault("dispatchReminder", reminder_text)
+    out.setdefault("dispatchReminder", combined_text)
     if "pilotGuard" not in out:
         wm = _next_pilot_guard()
         if wm:

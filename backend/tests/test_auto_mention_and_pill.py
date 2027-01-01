@@ -162,27 +162,38 @@ class TestAutoMentionStateMachine(unittest.TestCase):
         self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=False), has_active_calls=True, now=27.0))
         self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), has_active_calls=True, now=28.0))
 
-        # 4b. User types real body text and sends -> pre-injects immediately ONCE, and delayed pending/RID arrival binds without double-injecting.
+        # 4b. Authoritative submission_seq tracking: editing/clearing drafts or deleting from head while generating NEVER re-injects until submission_seq advances.
         r1 = "a1b2c3d4e5f60001"
         r2 = "a1b2c3d4e5f60002"
         r3 = "a1b2c3d4e5f60003"
         r4 = "a1b2c3d4e5f60004"
         r5 = "a1b2c3d4e5f60005"
-        self.assertFalse(
-            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="next question", dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=30.0)
-        )
+        # First turn submission_seq 0 -> 1 unlocks once when editor is blank
         self.assertTrue(
-            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=30.3)
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=30.0)
         )
-        # User deletes @ArcPilot at 0.3s -> delayed submission_seq=2/dom_turn_seq=2 arrives (pending then confirmed) -> must NOT inject again!
+        # While generating in turn 1, user types draft or deletes from head ("ArcPilot" -> "Pilot" -> "") -> must stay suppressed!
         self.assertFalse(
-            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1", turn_id="", submission_seq=2), now=30.5)
-        )
-        self.assertFalse(
-            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1", turn_id=r2, submission_seq=2), now=30.6)
+            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="draft text", is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=30.2)
         )
         self.assertFalse(
-            sm.evaluate(_blank_focused_snap(chat, is_generating=False, dom_turn_seq=2, tab_instance_id="t1", turn_id=r2, submission_seq=2), now=35.0)
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=32.5)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="ArcPilot ", is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=32.6)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=35.0)
+        )
+        # Only actual submission_seq=2 unlocks once (and subsequent RID confirmation does NOT double-inject).
+        self.assertTrue(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1", turn_id="", submission_seq=2), now=37.0)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1", turn_id=r2, submission_seq=2), now=37.2)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=False, dom_turn_seq=2, tab_instance_id="t1", turn_id=r2, submission_seq=2), now=39.5)
         )
 
         # 4c. Next turn with identical prompt text (submission_seq 2 -> 3, pending -> confirmed) unlocks ONCE on pending and NEVER re-triggers on RID arrival.
@@ -222,6 +233,34 @@ class TestAutoMentionStateMachine(unittest.TestCase):
         self.assertTrue(
             sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=6, tab_instance_id="t1", turn_id="", submission_seq=6), now=63.0)
         )
+
+    def test_pure_uia_fallback_and_manual_mention_baseline_guard(self) -> None:
+        # Tier 3 pure UIA fallback: clearing draft while generating does NOT re-inject; sending from idle DOES unlock once.
+        sm = AutoMentionStateMachine(enabled=True, all_chats=False, cooldown_sec=1.0)
+        chat = "/app/chat_uia_only"
+        sm.activate_chat(chat)
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=10.0))
+        # Draft typed & cleared while AI is already generating -> no re-inject
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="abc", is_generating=True), now=11.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=13.0))
+        # Draft typed while idle, then sent (blank + generating) -> unlocks once
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="real msg", is_generating=False), now=15.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=16.5))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=18.5))
+
+        # Mid-chat manual mention / toggle baseline guard: None -> 3 must NOT falsely advance turn.
+        chat2 = "/app/chat_mid_toggle"
+        sm.activate_chat(chat2)
+        sm.mark_manual_mention(chat2, now=20.0)
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat2, is_generating=True, submission_seq=3), now=22.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat2, is_generating=True, submission_seq=4), now=24.0))
+
+        # Cross-tab reload resets stale submission_seq baseline so new tab starting at 0 -> 1 still unlocks.
+        chat3 = "/app/chat_reload"
+        sm.activate_chat(chat3)
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat3, tab_instance_id="tab1", submission_seq=5), now=30.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat3, tab_instance_id="tab2", submission_seq=0), now=32.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat3, tab_instance_id="tab2", submission_seq=1), now=34.0))
 
     def test_gating_cooldown_generating_approvals_unfocused(self) -> None:
         sm = AutoMentionStateMachine(enabled=True, all_chats=True, cooldown_sec=1.8)

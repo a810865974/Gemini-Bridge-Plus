@@ -60,17 +60,17 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         )
         self.assertEqual(eng_c, "codex")
 
-    def test_auto_falls_back_to_gemini_web_only_for_readonly_when_cli_all_off(self) -> None:
+    def test_auto_falls_back_to_gemini_web_when_cli_all_off(self) -> None:
         save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": False, "geminiWebEnabled": True})
         eng_r, _, _, _ = self.mgr._resolve_params(
             engine="auto", readonly=True, effort="", model="", explicit_override=False,
         )
         self.assertEqual(eng_r, "gemini_web")
 
-        with self.assertRaisesRegex(RuntimeError, r"Codex 与 AGY 写引擎开关均已关闭.*本地文件工具"):
-            self.mgr._resolve_params(
-                engine="auto", readonly=False, effort="", model="", explicit_override=False,
-            )
+        eng_w, _, _, _ = self.mgr._resolve_params(
+            engine="auto", readonly=False, effort="", model="", explicit_override=False,
+        )
+        self.assertEqual(eng_w, "gemini_web")
 
         save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": False, "geminiWebEnabled": False})
         with self.assertRaisesRegex(RuntimeError, r"所有协同引擎开关均已关闭"):

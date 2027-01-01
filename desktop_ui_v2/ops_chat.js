@@ -61,11 +61,12 @@
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
   const hardErrStatusRe = /deny|denied|cancel|expired|interrupted|timed_out|timeout/i;
   const hardErrTextRe = /timed?\s*out|timeout|permission\s+denied|access\s+denied|forbidden|unauthorized|cancelled|canceled|interrupted|已取消|超时|拒绝|无权限/i;
-  const VALID_OUTCOMES = new Set(["ok", "soft_miss", "real_error", "running"]);
+  const VALID_OUTCOMES = new Set(["ok", "soft_miss", "real_error", "running", "blocked"]);
   function classifyStepOutcome(st) {
     if (!st) return "ok";
     if (VALID_OUTCOMES.has(st.outcome)) return st.outcome;
     if (st.running || isRunning(st.status)) return "running";
+    if (String(st.status || "").toLowerCase() === "blocked") return "blocked";
     if (!isError(st.status)) return "ok";
     if (readOnlyProbeActions.has(st.action) && !hardErrStatusRe.test(st.status || "")) {
       const allText = [st.error, st.errorMessage, st.message, st.summary, st.log].filter(Boolean).join("\n");
@@ -130,7 +131,8 @@
     for (const entry of ordered) {
       const previous = entries[entries.length - 1];
       if (!entry.turn && canMerge(entry.st) && previous?.items
-          && previous.items[0].st.action === entry.st.action) {
+          && previous.items[0].st.action === entry.st.action
+          && (classifyStepOutcome(previous.items[0].st) === "blocked") === (classifyStepOutcome(entry.st) === "blocked")) {
         const groupPid = previous.projectId || "";
         const entryPid = entry.st.projectId || "";
         if (!groupPid || !entryPid || groupPid === entryPid) {
@@ -669,9 +671,10 @@
         const isGroupOpen = groupExpansion.get(turnKey) === true;
         const hasRun = items.some(({ st: x }) => classifyStepOutcome(x) === "running");
         const realErrs = items.filter(({ st: x }) => classifyStepOutcome(x) === "real_error").length;
-        const gIcon = hasRun ? "🔄" : realErrs > 0 ? "⚠️" : "✅";
-        const gPill = hasRun
-          ? `<span class="pill info">${esc(formatStatus("running"))}</span>`
+        const blocked = classifyStepOutcome(firstSt) === "blocked";
+        const gIcon = hasRun ? "🔄" : realErrs > 0 ? "⚠️" : blocked ? "ℹ️" : "✅";
+        const gPill = hasRun || blocked
+          ? `<span class="pill info">${esc(formatStatus(blocked ? "blocked" : "running"))}</span>`
           : realErrs > 0
             ? `<span class="pill warn">${esc(formatStatus("error"))}</span>`
             : `<span class="pill ok">${esc(formatStatus("ok"))}</span>`;
@@ -688,9 +691,9 @@
           </summary>
           <div class="td-ops-list">${items.map(({ st: x }) => {
             const oc = classifyStepOutcome(x);
-            const ci = oc === "running" ? "🔄" : oc === "real_error" ? "⚠️" : oc === "soft_miss" ? "ℹ️" : "✅";
-            const cp = oc === "running" ? "info" : oc === "real_error" ? "warn" : oc === "soft_miss" ? "" : "ok";
-            const cs = x.status || (x.running ? "running" : "ok");
+            const ci = oc === "running" ? "🔄" : oc === "real_error" ? "⚠️" : blocked || oc === "soft_miss" ? "ℹ️" : "✅";
+            const cp = blocked || oc === "running" ? "info" : oc === "real_error" ? "warn" : oc === "soft_miss" ? "" : "ok";
+            const cs = blocked ? "blocked" : x.status || (x.running ? "running" : "ok");
             return `<div class="td-ops-step td-merged-step"${stepRawAttrs(x, esc)}>
               <div class="td-ops-head">
                 <div class="td-ops-meta"><span>${ci}</span>${formatStepMeta(x, options)}</div>
@@ -1088,7 +1091,7 @@
       const verifyKey = firstItem.callId || firstItem.id || `verify:${firstItem.createdAt || group.ts || verifyIndex}`;
       const verifyOpen = verifyExpansion.get(verifyKey) === true;
       const rowsHtml = items.map(({ st }) => {
-        const icon = (st.running || isRunning(st.status)) ? "🔄" : isError(st.status) ? "⚠️" : "✅";
+        const icon = classifyStepOutcome(st) === "blocked" ? "ℹ️" : (st.running || isRunning(st.status)) ? "🔄" : isError(st.status) ? "⚠️" : "✅";
         const label = formatAction(st.action);
         const brief = String(st.summary || st.title || "").trim();
         return `<div class="td-verify-item">
@@ -1346,9 +1349,10 @@
       const key = first.st.callId || first.st.id || `${first.st.createdAt}:${first.idx}`;
       const hasRunning = items.some(({ st }) => classifyStepOutcome(st) === "running");
       const realErrorCount = items.filter(({ st }) => classifyStepOutcome(st) === "real_error").length;
-      const groupIcon = hasRunning ? "🔄" : realErrorCount > 0 ? "⚠️" : "✅";
-      const groupPill = hasRunning
-        ? `<span class="pill info">${esc(formatStatus("running"))}</span>`
+      const blocked = classifyStepOutcome(first.st) === "blocked";
+      const groupIcon = hasRunning ? "🔄" : realErrorCount > 0 ? "⚠️" : blocked ? "ℹ️" : "✅";
+      const groupPill = hasRunning || blocked
+        ? `<span class="pill info">${esc(formatStatus(blocked ? "blocked" : "running"))}</span>`
         : realErrorCount > 0
           ? `<span class="pill warn">${esc(formatStatus("error"))}</span>`
           : successPill;
@@ -1361,9 +1365,9 @@
         })}
         <div class="td-ops-list">${items.map(({ st }) => {
           const outcome = classifyStepOutcome(st);
-          const childIcon = outcome === "running" ? "🔄" : outcome === "real_error" ? "⚠️" : outcome === "soft_miss" ? "ℹ️" : "✅";
-          const childPillCls = outcome === "running" ? "info" : outcome === "real_error" ? "warn" : outcome === "soft_miss" ? "" : "ok";
-          const childStatus = st.status || (st.running ? "running" : "ok");
+          const childIcon = outcome === "running" ? "🔄" : outcome === "real_error" ? "⚠️" : blocked || outcome === "soft_miss" ? "ℹ️" : "✅";
+          const childPillCls = blocked || outcome === "running" ? "info" : outcome === "real_error" ? "warn" : outcome === "soft_miss" ? "" : "ok";
+          const childStatus = blocked ? "blocked" : st.status || (st.running ? "running" : "ok");
           return `
           <div class="td-ops-step td-merged-step"${stepRawAttrs(st, esc)}>
             <div class="td-ops-head">

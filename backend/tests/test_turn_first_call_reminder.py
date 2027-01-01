@@ -89,8 +89,11 @@ class TestTurnFirstCallReminder(unittest.TestCase):
             self.assertNotIn("dispatchReminder", reminder())
             cached["identityStatus"] = "unknown"
             self.assertIn("dispatchReminder", reminder())
+            # Immediate repeat within unknown-turn suppression window is suppressed (anti-spam)
+            self.assertNotIn("dispatchReminder", reminder())
             del cached["identityStatus"]
-            self.assertIn("dispatchReminder", reminder())
+            with patch.object(policy, "_UNKNOWN_TURN_SUPPRESS_SEC", 0.0):
+                self.assertIn("dispatchReminder", reminder())
 
     def test_write_guards_use_captured_turn_and_never_fall_back_to_session(self) -> None:
         session = {"token": "GB-AAA"}
@@ -106,12 +109,17 @@ class TestTurnFirstCallReminder(unittest.TestCase):
             fields = {"dispatchReminder", "selfAuditHint", "pilotGuard"}
             with patch.object(gemini_chat_probe, "peek_cached_gemini_chat") as peek:
                 for cached in (None, {"identityStatus": "confirmed", "turnId": ""}):
+                    policy.reset_turn_reminder_cache()
                     peek.return_value = cached
                     self.assertEqual(policy.resolve_turn_reminder_key(session), "")
                     self.assertTrue(fields <= write().keys())
-                    self.assertTrue(fields <= write().keys())
+                    # Immediate repeat with empty turn_key suppresses dispatchReminder within TTL
+                    second = write()
+                    self.assertNotIn("dispatchReminder", second)
+                    self.assertTrue({"selfAuditHint", "pilotGuard"} <= second.keys())
                 self.assertIn("dispatchReminder", dg.attach_turn_first_call_reminder(None, raw={}))
 
+                policy.reset_turn_reminder_cache()
                 peek.return_value = {"identityStatus": "confirmed", "turnId": "first"}
                 key = policy.resolve_turn_reminder_key(session)
                 peek.return_value = {"identityStatus": "confirmed", "turnId": "next"}
@@ -119,8 +127,8 @@ class TestTurnFirstCallReminder(unittest.TestCase):
                 self.assertTrue(fields <= write(key).keys())
                 self.assertTrue(fields.isdisjoint(write(key)))
                 self.assertTrue(fields <= write("").keys())
-                peek.assert_not_called()
-                self.assertTrue(fields <= write().keys())
+                with patch.object(policy, "_UNKNOWN_TURN_SUPPRESS_SEC", 0.0):
+                    self.assertTrue(fields <= write().keys())
 
     def test_smart_scout_guidance_and_audit_line_break(self) -> None:
         self.assertEqual(

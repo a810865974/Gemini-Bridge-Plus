@@ -244,25 +244,25 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.calls[-1]["model"], "fast")
             self.assertEqual(fake.calls[-1]["timeout_s"], expected)
 
-    def test_rejects_write_delegate_on_gemini_web(self) -> None:
+    def test_allows_write_delegate_on_gemini_web(self) -> None:
+        eng, _, _, _ = self.mgr._resolve_params(
+            engine="gemini_web",
+            readonly=False,
+            effort="low",
+            model="",
+            explicit_override=False,
+        )
+        self.assertEqual(eng, "gemini_web")
+        # copilot_web remains readonly-only
         with self.assertRaises(ValueError) as ctx:
             self.mgr._resolve_params(
-                engine="gemini_web",
+                engine="copilot_web",
                 readonly=False,
                 effort="low",
                 model="",
                 explicit_override=False,
             )
         self.assertIn("只读", str(ctx.exception))
-        # Explicit user override allows write delegation on gemini_web
-        eng, _, _, _ = self.mgr._resolve_params(
-            engine="gemini_web",
-            readonly=False,
-            effort="low",
-            model="",
-            explicit_override=True,
-        )
-        self.assertEqual(eng, "gemini_web")
 
     async def test_runner_maps_effort_and_session_reuse(self) -> None:
         fake = _FakeDriver()

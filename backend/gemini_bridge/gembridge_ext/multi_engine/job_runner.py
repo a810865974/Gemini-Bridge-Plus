@@ -920,6 +920,7 @@ class _JobRunState:
             "model": self.mdl,
             "effort": self.eff,
             "readonly": self.readonly,
+            "review": bool(self.review),
             "isReview": bool(self.review),
             "badge": self.badge,
             "projectId": self.project_id,
