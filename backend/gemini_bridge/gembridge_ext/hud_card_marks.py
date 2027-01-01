@@ -333,14 +333,14 @@ def annotate_cards(directory: Path, cards: list[dict[str, Any]]) -> list[dict[st
     for card in cards:
         if not isinstance(card, dict):
             continue
-        primary = str(card.get("orgKey") or card.get("turnId") or card.get("id") or "").strip()
+        primary = str(card.get("orgKey") or card.get("cardId") or card.get("id") or "").strip()
         if primary:
             lookup_keys.append(primary)
     marks = get_marks_map(directory, lookup_keys)
     for card in cards:
         if not isinstance(card, dict):
             continue
-        primary = str(card.get("orgKey") or card.get("turnId") or card.get("id") or "").strip()
+        primary = str(card.get("orgKey") or card.get("cardId") or card.get("id") or "").strip()
         mark = marks.get(primary) if primary else None
         card["starred"] = bool(mark["starred"]) if mark else False
         card["note"] = str(mark["note"]) if mark else ""

@@ -6,7 +6,15 @@ import unittest
 from unittest.mock import patch
 
 from gemini_bridge.control_store import Store
-from gemini_bridge.gembridge_ext import chat_turn_store, gemini_chat_probe, host_chat_grouping, turn_binding
+from gemini_bridge.gembridge_ext import (
+    chat_turn_store,
+    gemini_chat_probe,
+    host_chat_grouping,
+    hub_native_ops,
+    hud_org,
+    turn_binding,
+)
+from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
 from gemini_bridge.gembridge_ext import gemini_client_state as state
 from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
@@ -185,3 +193,104 @@ class ExecutionCards(unittest.TestCase):
                     self.assertIsNone(db.execute("SELECT card_id FROM activity WHERE seq=1").fetchone()[0])
             finally:
                 store.close()
+
+    def test_same_turn_two_cards_org_hide_archive_and_delete_isolated(self):
+        with self.store.tx() as db:
+            db.execute("INSERT OR REPLACE INTO connections(id,label) VALUES (?,?)", ("conn", "Gemini"))
+            for card_id, summary in (("card_a", "step a"), ("card_b", "step b")):
+                key = self.store.start_tool_call(
+                    db, "i", "p", "apply_patch", chat_path="/app/" + CHAT, card_id=card_id,
+                )
+                row = self.store.tool_call(db, "i", key)
+                self.store.event(
+                    db, None, "conn", "p", "apply_patch", "succeeded", summary,
+                    chat_id=CHAT, turn_id=A, call_id=key,
+                )
+                self.store.close_tool_call(db, row, "succeeded")
+            db.execute("UPDATE activity SET turn_id=? WHERE chat_id=?", (A, CHAT))
+
+        self.assertEqual(hud_org.card_org_key({"id": "card_a", "cardId": "card_a", "turnId": A}), "card_a")
+        self.assertEqual(hud_org.card_org_key({"id": "card_b", "turnId": A}), "card_b")
+
+        # Archiving card_a must not hide or archive card_b sharing the same turn_id
+        hud_org.set_hud_archived(self.base, scope="card", key="card_a", archived=True)
+        org = hud_org.load_hud_org(self.base)
+        active, arch_cnt = hud_org.apply_hud_org(self.groups(), org)
+        self.assertEqual(arch_cnt, 1)
+        self.assertEqual([g["id"] for g in active], ["card_b"])
+        arch_rows = self.store.activity_for_archive(archived_cards={"card_a"})
+        self.assertEqual({r["cardId"] for r in arch_rows}, {"card_a"})
+        per_rows, _, _ = self.store.activity_per_chat(default_turns_per_chat=1, archived_cards={"card_a"})
+        self.assertIn("card_b", {r["cardId"] for r in per_rows})
+
+        # Deleting card_a must not delete card_b rows or card_b checkpoints sharing turn_id=A
+        f1 = self.base / "one.py"
+        f2 = self.base / "two.py"
+        f1.write_text("1\n", encoding="utf-8")
+        f2.write_text("2\n", encoding="utf-8")
+        cp_store = CheckpointStore(self.base / "checkpoints")
+        cp1 = cp_store.capture([f1], action="apply_patch", project="p", chat_id=CHAT, turn_id=A)
+        cp2 = cp_store.capture([f2], action="apply_patch", project="p", chat_id=CHAT, turn_id=A)
+        self.assertTrue(cp1 and cp2)
+
+        res = hub_native_ops._op_hud_org_delete(
+            {"scope": "card", "key": "card_a", "cardId": "card_a", "checkpointIds": [cp1]},
+            self.base,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["deletedActivity"], 1)
+        self.assertEqual(res["deletedCheckpoints"], 1)
+        self.assertEqual([r["cardId"] for r in self.rows()], ["card_b"])
+        remaining_cps = {cp["id"] for cp in cp_store.list_checkpoints(limit=20)}
+        self.assertNotIn(cp1, remaining_cps)
+        self.assertIn(cp2, remaining_cps)
+        visible_after, _ = hud_org.apply_hud_org(self.groups(), hud_org.load_hud_org(self.base))
+        self.assertEqual([g["id"] for g in visible_after], ["card_b"])
+
+    def test_activity_for_detail_card_id_uses_single_index_without_temp_btree(self):
+        with self.store.tx() as db:
+            db.execute("INSERT OR REPLACE INTO connections(id,label) VALUES (?,?)", ("conn", "Gemini"))
+            for cid, summary in (("card_target", "step 1"), ("card_neighbor", "step 2"), ("card_target", "step 3")):
+                self.store.event(
+                    db, None, "conn", "p", "read_file", "succeeded", summary,
+                    chat_id=CHAT, turn_id=A, card_id=cid,
+                )
+        traced_sql: list[str] = []
+        with self.store.read_snapshot() as snap:
+            snap.set_trace_callback(traced_sql.append)
+            rows, win = self.store.activity_for_detail(card_id="card_target", snapshot=snap)
+            snap.set_trace_callback(None)
+            self.assertIsNotNone(win)
+            self.assertEqual([r["summary"] for r in rows], ["step 3", "step 1"])
+            self.assertEqual({r["cardId"] for r in rows}, {"card_target"})
+            card_queries = [q for q in traced_sql if "WHERE a.card_id=" in q]
+            self.assertEqual(len(card_queries), 1, traced_sql)
+            plan_rows = snap.execute(f"EXPLAIN QUERY PLAN {card_queries[0]}").fetchall()
+            plan_text = " | ".join(str(r[3]) for r in plan_rows)
+            self.assertIn("idx_activity_card", plan_text)
+            self.assertNotIn("TEMP B-TREE", plan_text.upper())
+            self.assertNotIn("MULTI-INDEX OR", plan_text.upper())
+
+    def test_ops_detail_no_health_probe_and_missing_card_no_full_scan(self):
+        import json
+        from gemini_bridge.gembridge_ext import hub_hud_ops
+
+        (self.base / "runtime.json").write_text(
+            json.dumps({"origin": "http://127.0.0.1:47645", "port": 47645, "nonce": "n1"}),
+            encoding="utf-8",
+        )
+        with self.store.tx() as db:
+            db.execute("INSERT OR REPLACE INTO connections(id,label) VALUES (?,?)", ("conn", "Gemini"))
+            self.store.event(
+                db, None, "conn", "p", "read_file", "succeeded", "read a.py",
+                chat_id=CHAT, turn_id=A, card_id="card_only",
+            )
+        with patch("gemini_bridge.native_host.health", side_effect=AssertionError("ops.detail must not call health()")), \
+                patch.object(Store, "activity", side_effect=AssertionError("ops.detail must not full-scan Store.activity")), \
+                patch.object(hub_hud_ops, "_detail_chat_payload", return_value={}):
+            found = hub_hud_ops.read_ops("ops.detail", {"groupId": "card_only", "lang": "zh-CN"}, self.base)
+            self.assertIsNotNone(found["card"])
+            self.assertEqual(found["card"]["id"], "card_only")
+            missing = hub_hud_ops.read_ops("ops.detail", {"groupId": "card_nonexistent", "lang": "zh-CN"}, self.base)
+            self.assertIsNone(missing["card"])
+            self.assertEqual(missing["diffs"], [])

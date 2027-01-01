@@ -378,14 +378,13 @@
           `确认彻底删除「${item.title}」的归档记录与关联快照？\n\n仅删除 Bridge 历史记录，不会删除本地项目源代码。`
         );
         if (!ok) return;
+        const cardId = item.key || item.id || "";
         const res = await dispatch("hud.org.delete", {
           scope: "card",
-          key: item.key,
-          chatId: item.chatId || "",
-          turnId: item.turnId || "",
+          key: cardId,
+          cardId,
           activityIds: (item.steps || []).map((s) => s.id).filter(Boolean),
           checkpointIds: item.checkpointIds || [],
-          extraCardKeys: item.id && item.id !== item.key ? [item.id] : [],
         });
         if (res.ok) {
           toast("已彻底删除");

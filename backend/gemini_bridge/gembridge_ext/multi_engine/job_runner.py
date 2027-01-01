@@ -898,6 +898,22 @@ class _JobRunState:
             prompt_notes.append(f"本次 Prompt 较长（{len(self.full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
 
     def _register_job(self, prompt_notes: list[str], take_clean: str) -> None:
+        plan_snapshot: dict[str, Any] | None = None
+        if self.review and self.project_id:
+            state_dir = getattr(self.mgr, "state", None)
+            if state_dir is not None:
+                try:
+                    from .. import plan_store
+
+                    active = plan_store.get_active_plan(state_dir, self.project_id)
+                    if active is not None and active.get("archived_at") is None:
+                        plan_snapshot = {
+                            "plan_id": str(active["id"]),
+                            "approved_revision": int(active["approved_revision"]),
+                            "change_version": int(active["change_version"]),
+                        }
+                except Exception:
+                    pass
         self.job = {
             "jobId": self.job_id,
             "engine": self.eng,
@@ -942,6 +958,8 @@ class _JobRunState:
                 "reasons": list(self.session_route.reasons),
             },
         }
+        if plan_snapshot is not None:
+            self.job["planSnapshot"] = plan_snapshot
         self.registered_job_id = self.job_id
         reg = getattr(self.mgr, "_job_registry", None)
         if reg is not None and callable(getattr(reg, "register_job", None)):

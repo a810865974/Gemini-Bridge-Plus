@@ -740,15 +740,23 @@
             okLabel: t("hud.deleteConfirm"),
           });
           if (!ok) return;
-          const res = await dispatch("hud.org.delete", {
-            scope: target.scope,
-            key: target.key,
-            chatId: target.chatId || "",
-            turnId: target.turnId || "",
-            activityIds: target.actIds || [],
-            checkpointIds: target.cpIds || [],
-            extraCardKeys: target.cardId && target.cardId !== target.key ? [target.cardId] : [],
-          });
+          const cardId = target.cardId || target.key || "";
+          const deletePayload = target.scope === "card"
+            ? {
+                scope: "card",
+                key: cardId,
+                cardId,
+                activityIds: target.actIds || [],
+                checkpointIds: target.cpIds || [],
+              }
+            : {
+                scope: target.scope,
+                key: target.key,
+                chatId: target.chatId || "",
+                activityIds: target.actIds || [],
+                checkpointIds: target.cpIds || [],
+              };
+          const res = await dispatch("hud.org.delete", deletePayload);
           if (res.ok) {
             toast(t("hud.deleteOk"));
             await pollLoop();

@@ -724,18 +724,9 @@ class Permissions:
         result = None
         state, status, log = "failed", "failed", None
         failure = None
-        verification_snapshot = None
         try:
             tool, session, call_id, result = self._prepare_execution(cid, name, args, scope, revision, approval_id, session)
             if call_id is not None:
-                try:
-                    from .gembridge_ext.plan_gate import capture_verification_snapshot
-
-                    verification_snapshot = capture_verification_snapshot(
-                        self.store.directory, action=name, args=args, scope=scope,
-                    )
-                except Exception:
-                    logger.debug("Plan gate pre-execution snapshot failed", exc_info=True)
                 job_token = executing_job.set((call_id, approval_id, cid))
                 result = await self._invoke_tool(tool, cid, name, args, scope, revision, signature, session=session)
             state, log = self.describe(result)
@@ -755,8 +746,7 @@ class Permissions:
             if call_id is not None or result is not None or (approval_id is None and failure is not None):
                 background = status == "running" and call_id in self.local_jobs
                 self._record_execution(cid, name, args, scope, approval_id, call_id, state, status,
-                                       log, result, failure, background=background,
-                                       verification_snapshot=verification_snapshot)
+                                       log, result, failure, background=background)
                 if not background:
                     self.local_jobs.pop(call_id, None)
 
@@ -789,7 +779,7 @@ class Permissions:
         return tool, session, call_id, None
 
     def _record_execution(self, cid, name, args, scope, approval_id, call_id, state, status,
-                          log, result, failure, *, background, verification_snapshot=None):
+                          log, result, failure, *, background):
         lang = self.store.language()
         summary = failure if failure is not None else self._activity_summary(name, args, scope, lang=lang)
         with self.store.tx() as db:
@@ -837,7 +827,6 @@ class Permissions:
                     args=args,
                     scope=scope,
                     result=result,
-                    verification_snapshot=verification_snapshot,
                 )
             except Exception:
                 logger.debug("Plan gate post-execution hook failed", exc_info=True)

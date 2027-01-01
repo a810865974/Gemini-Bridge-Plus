@@ -1,12 +1,55 @@
 """Build and persist a terminal job snapshot before the runner publishes it."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Callable
 
 from ..effective_policy import resolve_effective_policy
 from .common import _now_iso
 from .delegate_guard import _count_unified_diff_lines, build_review_policy
+
+logger = logging.getLogger(__name__)
+
+_EXT_REVIEW_ENGINE_MAP = {
+    "gemini_web": "gemini",
+    "gemini_web_2": "gemini",
+    "gemini": "gemini",
+    "copilot_web": "copilot",
+    "copilot": "copilot",
+}
+
+
+def _stamp_ext_review_if_applicable(mgr: Any, job: dict[str, Any], final_status: str) -> None:
+    if final_status != "completed" or job.get("error") or not job.get("isReview"):
+        return
+    snap = job.get("planSnapshot")
+    if not isinstance(snap, dict):
+        return
+    plan_id = str(snap.get("plan_id") or "").strip()
+    arev = snap.get("approved_revision")
+    cv = snap.get("change_version")
+    if not plan_id or arev is None or cv is None:
+        return
+    mapped = _EXT_REVIEW_ENGINE_MAP.get(str(job.get("engine") or "").strip().lower())
+    state_dir = getattr(mgr, "state", None)
+    project_id = str(job.get("projectId") or "").strip()
+    if not mapped or state_dir is None or not project_id:
+        return
+    try:
+        from .. import plan_store
+
+        plan_store.record_verification(
+            state_dir,
+            project_id,
+            "ext_review",
+            engines=[mapped],
+            expected_plan_id=plan_id,
+            expected_approved_revision=int(arev),
+            expected_change_version=int(cv),
+        )
+    except Exception:
+        logger.debug("External review verification stamp failed", exc_info=True)
 
 
 def finalize_terminal_job(
@@ -123,6 +166,7 @@ def finalize_terminal_job(
             mgr._persist_usage_record(terminal, assistant_text=assistant_text)
         except Exception as exc:
             job["notes"].append(f"持久化用量记录失败: {exc}")
+        _stamp_ext_review_if_applicable(mgr, terminal, final_status)
         return terminal
     except Exception as exc:
         job["notes"].append(f"终态整理异常: {exc}")

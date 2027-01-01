@@ -991,10 +991,9 @@
 .hud-plan-tab-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; display: inline-block; transition: background 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease; }
 .hud-plan-tab-dot.is-on { background: var(--ok-dot, #16a34a); box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.22); }
 .hud-plan-tab-dot.is-off { background: var(--muted, #94a3b8); opacity: 0.65; box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.16); }
-.hud-plan-pending-strip { background: rgba(230, 126, 34, 0.08); border-bottom: 1px solid rgba(230, 126, 34, 0.28); padding: 5px 10px; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }
-.hud-plan-pending-row { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 11.5px; }
-.hud-plan-pending-tag { flex-shrink: 0; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700; background: rgba(230, 126, 34, 0.2); color: #c2410c; }
-.hud-plan-pending-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.hud-plan-pending-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 700; line-height: 1; background: #d97706; color: #fff; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.hud-plan-pending-badge.hidden { display: none; }
+:root[data-theme="dark"] .hud-plan-pending-badge { background: #f59e0b; color: #18181b; }
 @media (prefers-reduced-motion: reduce) { .hud-ops-tab-caret, .hud-ops-tab-caret svg, .hud-ops-tab-menu { transition: none; } }
 
 /* Plans Tab Toolbar & Layered Multi-Stage Plan Cards */
@@ -1010,12 +1009,28 @@
 .plan-group-toggle .gb-chevron-wrap { width: var(--gb-chevron-size, 12px); height: var(--gb-chevron-size, 12px); color: var(--gb-chevron-color, var(--muted)); }
 .plan-group-toggle:hover .gb-chevron-wrap,
 .plan-group-toggle .gb-chevron-wrap.is-expanded { color: var(--text); }
-.plan-card { background: var(--card-bg); border: 1px solid var(--card-border, var(--border)); border-radius: var(--radius-md, 8px); padding: 8px 9px; display: flex; flex-direction: column; gap: 6px; }
-.plan-card.is-active { border-color: var(--info-border, rgba(37, 99, 235, 0.45)); box-shadow: 0 0 0 2px var(--info-bg, rgba(37, 99, 235, 0.08)); }
+.plan-card { position: relative; overflow: hidden; background: var(--card-bg); border: 1px solid var(--card-border, var(--border)); border-radius: var(--radius-md, 8px); padding: 8px 9px; display: flex; flex-direction: column; gap: 6px; transition: border-color 0.16s ease, box-shadow 0.18s ease; }
+.plan-card.is-waiting, .plan-card.is-active { padding-top: 10px; }
+.plan-card.is-waiting::before, .plan-card.is-active::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; border-radius: var(--radius-md, 8px) var(--radius-md, 8px) 0 0; pointer-events: none; }
+.plan-card.is-waiting { border-color: rgba(217, 119, 6, 0.44); box-shadow: 0 3px 10px rgba(217, 119, 6, 0.14), 0 1px 2px rgba(15, 23, 42, 0.05); }
+.plan-card.is-waiting::before { background: linear-gradient(90deg, #d97706, #fbbf24, #f59e0b); }
+.plan-card.is-active { border-color: rgba(37, 99, 235, 0.44); box-shadow: 0 3px 10px rgba(37, 99, 235, 0.14), 0 1px 2px rgba(15, 23, 42, 0.05); }
+.plan-card.is-active::before { background: linear-gradient(90deg, #2563eb, #06b6d4, #3b82f6, #06b6d4, #2563eb); background-size: 220% 100%; animation: planRibbonFlow 3.2s linear infinite; }
+:root[data-theme="sage"] .plan-card.is-waiting { border-color: rgba(180, 83, 9, 0.4); box-shadow: 0 3px 10px rgba(180, 83, 9, 0.13); }
+:root[data-theme="sage"] .plan-card.is-active { border-color: rgba(29, 78, 216, 0.4); box-shadow: 0 3px 10px rgba(29, 78, 216, 0.12); }
+:root[data-theme="dark"] .plan-card.is-waiting { border-color: rgba(251, 191, 36, 0.48); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(251, 191, 36, 0.16); }
+:root[data-theme="dark"] .plan-card.is-active { border-color: rgba(96, 165, 250, 0.46); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(56, 189, 248, 0.16); }
+@keyframes planRibbonFlow { 0% { background-position: 0% 50%; } 100% { background-position: 220% 50%; } }
+:root[data-anim-off="1"] .plan-card.is-active::before { animation: none; background-position: 0% 50%; }
+@media (prefers-reduced-motion: reduce) { .plan-card.is-active::before { animation: none; background-position: 0% 50%; } }
 .plan-card.is-interrupted { border-color: rgba(229, 72, 77, 0.45); }
 .plan-card.is-done { opacity: 0.72; }
 .plan-card-row1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.plan-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.plan-meta-row .plan-meta-pills { flex: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; gap: 3px; }
+.plan-meta-row .plan-pill { font-size: 10px; padding: 1px 4px; line-height: 1.25; }
 .plan-card-btns { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.plan-act-btn { height: var(--pill-height, 22px); padding: var(--pill-padding, 0 9px); font-size: var(--pill-font-size, 11.5px); line-height: var(--pill-line-height, 1.35); border-radius: var(--radius-sm); box-sizing: border-box; }
 .plan-st-ico { width: 15px; height: 15px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .plan-st-ico svg { width: 14px; height: 14px; display: block; }
 .plan-st-ico.st-active { color: #2563eb; }
@@ -1028,6 +1043,8 @@
 .plan-pill { font-size: 10.5px; line-height: 1.3; padding: 1px 6px; border-radius: 4px; background: var(--subtle-bg); color: var(--text-2); border: 1px solid var(--border); white-space: nowrap; }
 .plan-pill.ok { color: #15803d; background: rgba(22, 163, 74, 0.1); border-color: rgba(22, 163, 74, 0.25); }
 .plan-pill.warn { color: #b45309; background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.3); }
+.plan-pill.is-waiting { color: #b45309; background: rgba(245, 158, 11, 0.18); border-color: rgba(217, 119, 6, 0.42); font-weight: 650; }
+:root[data-theme="dark"] .plan-pill.is-waiting { color: #fbbf24; background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.38); }
 .plan-pill.is-muted { color: var(--muted); }
 .plan-draft-cfg { padding-top: 4px; border-top: 1px dashed var(--border); }
 .plan-stages { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; border-top: 1px dashed var(--border); }

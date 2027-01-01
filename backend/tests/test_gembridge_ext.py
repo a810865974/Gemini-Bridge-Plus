@@ -2112,31 +2112,38 @@ class TestGemBridgeExt(unittest.TestCase):
                     chat_id="chat_tl", chat_title="文件改动两级树测试对话标题",
                     turn_id="turn_2", turn_prompt="再顺便调整 beta 参数",
                 )
+                db.execute("UPDATE activity SET card_id='card_1' WHERE turn_id='turn_1'")
+                db.execute("UPDATE activity SET card_id='card_2' WHERE turn_id='turn_2'")
 
             # 1. Timeline splits same-chat checkpoints by distinct turnId
             tl = build_unified_timeline(state, cp_store, limit=20)
             self.assertEqual(tl["count"], 2)
             self.assertEqual(tl["items"][0]["chatId"], "chat_tl")
             self.assertNotEqual(tl["items"][0]["turnId"], tl["items"][1]["turnId"])
+            tl_card1_id = next(x["id"] for x in tl["items"] if x["turnId"] == "turn_1")
 
-            # 2. Rename chat & card via native_host -> reflected in both ops.groups and timeline.get
+            # 2. Rename chat & card via native_host -> reflected in ops.groups and timeline.get
             r1 = native_host.dispatch({"v": 1, "op": "hud.org.rename", "scope": "chat", "key": "chat_tl", "title": "自定义对话名"}, directory=state)
             self.assertTrue(r1["ok"], r1)
-            r2 = native_host.dispatch({"v": 1, "op": "hud.org.rename", "scope": "card", "key": "turn_1", "title": "自定义轮次名"}, directory=state)
+            r2 = native_host.dispatch({"v": 1, "op": "hud.org.rename", "scope": "card", "key": "card_1", "title": "自定义轮次名"}, directory=state)
             self.assertTrue(r2["ok"], r2)
+            r3 = native_host.dispatch({"v": 1, "op": "hud.org.rename", "scope": "card", "key": tl_card1_id, "title": "自定义轮次名"}, directory=state)
+            self.assertTrue(r3["ok"], r3)
 
             ops_res = native_host.dispatch({"v": 1, "op": "ops.groups", "limit": 20}, directory=state)
             tl_res = native_host.dispatch({"v": 1, "op": "timeline.get", "limit": 20}, directory=state)
             self.assertEqual(ops_res["data"]["items"][0]["chatTitle"], "自定义对话名")
             self.assertEqual(tl_res["data"]["items"][0]["chatTitle"], "自定义对话名")
-            ops_t1 = next(x for x in ops_res["data"]["items"] if x["turnId"] == "turn_1")
-            tl_t1 = next(x for x in tl_res["data"]["items"] if x["turnId"] == "turn_1")
+            ops_t1 = next(x for x in ops_res["data"]["items"] if x["id"] == "card_1")
+            tl_t1 = next(x for x in tl_res["data"]["items"] if x["id"] == tl_card1_id)
             self.assertEqual(ops_t1["title"], "自定义轮次名")
             self.assertEqual(tl_t1["title"], "自定义轮次名")
 
-            # 3. Archive turn_1 -> hidden from both tabs, visible in hud.archive.list
-            ar = native_host.dispatch({"v": 1, "op": "hud.org.archive", "scope": "card", "key": "turn_1", "archived": True}, directory=state)
+            # 3. Archive card_1 / tl_card1_id -> hidden from both tabs, visible in hud.archive.list
+            ar = native_host.dispatch({"v": 1, "op": "hud.org.archive", "scope": "card", "key": "card_1", "archived": True}, directory=state)
             self.assertTrue(ar["ok"], ar)
+            ar_tl = native_host.dispatch({"v": 1, "op": "hud.org.archive", "scope": "card", "key": tl_card1_id, "archived": True}, directory=state)
+            self.assertTrue(ar_tl["ok"], ar_tl)
             ops_after = native_host.dispatch({"v": 1, "op": "ops.groups", "limit": 20}, directory=state)
             tl_after = native_host.dispatch({"v": 1, "op": "timeline.get", "limit": 20}, directory=state)
             self.assertEqual(ops_after["data"]["count"], 1)
@@ -2149,14 +2156,14 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(len(arch_list["data"]["ops"]), 1)
             self.assertEqual(len(arch_list["data"]["timeline"]), 1)
 
-            # 4. Delete turn_2 -> removes checkpoint JSON & activity row, source file untouched
+            # 4. Delete card_2 -> removes checkpoint JSON & activity row, source file untouched
             dl = native_host.dispatch(
                 {
                     "v": 1,
                     "op": "hud.org.delete",
                     "scope": "card",
-                    "key": "turn_2",
-                    "turnId": "turn_2",
+                    "key": "card_2",
+                    "cardId": "card_2",
                     "checkpointIds": [cp2],
                 },
                 directory=state,
@@ -5685,7 +5692,7 @@ class TestGemBridgeExt(unittest.TestCase):
         for node in (delegate, poll, poll["jobRef"]):
             for key in ("uiTitle", "uiTitleModel", "uiTitleStatus"):
                 self.assertEqual(node[key], ready[key])
-        aliased, _ = apply_hud_org([model_card], {"cardAliases": {"test-turn": "我的标题"}})
+        aliased, _ = apply_hud_org([model_card], {"cardAliases": {model_card["id"]: "我的标题"}})
         self.assertEqual(aliased[0]["title"], "我的标题")
         self.assertEqual(aliased[0]["autoTitle"], ready["uiTitle"])
         self.assertEqual(aliased[0]["turnPrompt"], prompt)

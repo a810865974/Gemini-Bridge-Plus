@@ -1772,7 +1772,9 @@ class ApprovalWatcher:
             try:
                 from .gembridge_ext.hub_hud_ops import read_hud_rev, read_sqlite_data_version
                 from .gembridge_ext.live_file_index import files_rev
+                from .gembridge_ext.plan_gate import get_waiting_plan_id
                 file_revision = files_rev()
+                waiting_plan_id = get_waiting_plan_id()
                 now_ts = time.time()
                 with self._conn_lock:
                     conn = self._get_ro_conn_locked(db_path)
@@ -1783,6 +1785,7 @@ class ApprovalWatcher:
                         and proj_mtime == self._last_proj_mtime
                         and quota_mtime == self._last_quota_mtime
                         and file_revision == getattr(self, "_last_file_revision", -1)
+                        and waiting_plan_id == getattr(self, "_last_waiting_plan_id", "")
                         and chat_sig is not None
                         and chat_sig == getattr(self, "_last_chat_sig", None)
                         and not self._seen_pending
@@ -1802,12 +1805,13 @@ class ApprovalWatcher:
                             usage_id, usage_engines = self._read_usage_state(conn)
                             eff_chat_sig = chat_sig if chat_sig is not None else getattr(self, "_last_chat_sig", None)
                             state_sig = (
-                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision, eff_chat_sig,
+                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision, waiting_plan_id, eff_chat_sig,
                             )
                         except sqlite3.Error:
                             state_sig = None
                     if self.on_state_change is None or state_sig is not None:
                         self._last_file_revision = file_revision
+                        self._last_waiting_plan_id = waiting_plan_id
                         if chat_sig is not None:
                             self._last_chat_sig = chat_sig
                         self._last_data_version = data_version

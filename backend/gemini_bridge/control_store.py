@@ -1712,6 +1712,7 @@ class Store(NoteRouting):
     def activity_for_detail(
         self,
         *,
+        card_id: str | None = None,
         seq: int | None = None,
         turn_id: str | None = None,
         chat_id: str | None = None,
@@ -1724,91 +1725,78 @@ class Store(NoteRouting):
         if snapshot is None:
             with self.read_snapshot() as db:
                 return self.activity_for_detail(
-                    seq=seq, turn_id=turn_id, chat_id=chat_id, call_id=call_id, job_id=job_id,
-                    snapshot=db, include_log=include_log,
+                    card_id=card_id, seq=seq, turn_id=turn_id, chat_id=chat_id,
+                    call_id=call_id, job_id=job_id, snapshot=db, include_log=include_log,
                 )
         cols = self._activity_select_cols(include_log)
+        resolved_card = str(card_id or "").strip()
         resolved_turn = str(turn_id or "").strip()
         resolved_call = str(call_id or "").strip()
-        if seq is None and resolved_call:
-            anchor = snapshot.execute(
-                "SELECT seq, turn_id, chat_id FROM activity WHERE call_id=? ORDER BY seq DESC LIMIT 1",
-                (resolved_call,),
-            ).fetchone()
-            if anchor is not None:
-                seq = int(anchor["seq"])
-                if not resolved_turn and anchor["turn_id"]:
-                    resolved_turn = str(anchor["turn_id"]).strip()
         resolved_job = str(job_id or "").strip()
-        if seq is None and not resolved_turn and resolved_job:
-            anchor = snapshot.execute(
-                "SELECT seq, turn_id, chat_id FROM activity WHERE job_id=? ORDER BY seq DESC LIMIT 1",
-                (resolved_job,),
-            ).fetchone()
-            if anchor is None:
+
+        def _query_by_card(cid: str) -> list[Any]:
+            return snapshot.execute(
+                f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                "WHERE a.card_id=? ORDER BY a.seq DESC LIMIT 250",
+                (cid,),
+            ).fetchall()
+
+        ordered_rows: list[Any] = _query_by_card(resolved_card) if resolved_card else []
+
+        if not ordered_rows:
+            if seq is None and resolved_call:
                 anchor = snapshot.execute(
-                    "SELECT seq, turn_id, chat_id FROM activity "
-                    "WHERE instr(',' || replace(coalesce(job_id, ''), ' ', '') || ',', ',' || ? || ',') > 0 "
-                    "ORDER BY seq DESC LIMIT 1",
+                    "SELECT seq, card_id, turn_id FROM activity WHERE call_id=? ORDER BY seq DESC LIMIT 1",
+                    (resolved_call,),
+                ).fetchone()
+                if anchor is not None:
+                    seq = int(anchor["seq"])
+                    resolved_card = str(anchor["card_id"] or "").strip()
+                    resolved_turn = resolved_turn or str(anchor["turn_id"] or "").strip()
+            if not ordered_rows and seq is None and not resolved_turn and resolved_job:
+                anchor = snapshot.execute(
+                    "SELECT seq, card_id, turn_id FROM activity WHERE job_id=? ORDER BY seq DESC LIMIT 1",
                     (resolved_job,),
                 ).fetchone()
-            if anchor is not None:
-                seq = int(anchor["seq"])
-                resolved_turn = str(anchor["turn_id"] or "").strip()
-        if seq is not None and not resolved_turn:
-            anchor = snapshot.execute(
-                "SELECT seq, turn_id, chat_id, created, started FROM activity WHERE seq=?",
-                (int(seq),),
-            ).fetchone()
-            if anchor is not None and anchor["turn_id"]:
-                resolved_turn = str(anchor["turn_id"]).strip()
+                if anchor is None:
+                    anchor = snapshot.execute(
+                        "SELECT seq, card_id, turn_id FROM activity "
+                        "WHERE instr(',' || replace(coalesce(job_id, ''), ' ', '') || ',', ',' || ? || ',') > 0 "
+                        "ORDER BY seq DESC LIMIT 1",
+                        (resolved_job,),
+                    ).fetchone()
+                if anchor is not None:
+                    seq = int(anchor["seq"])
+                    resolved_card = str(anchor["card_id"] or "").strip()
+                    resolved_turn = str(anchor["turn_id"] or "").strip()
+            if seq is not None and (not resolved_card or resolved_card == str(card_id or "").strip()):
+                anchor = snapshot.execute(
+                    "SELECT card_id, turn_id FROM activity WHERE seq=?",
+                    (int(seq),),
+                ).fetchone()
+                if anchor is not None:
+                    if anchor["card_id"]:
+                        resolved_card = str(anchor["card_id"]).strip()
+                    if not resolved_turn and anchor["turn_id"]:
+                        resolved_turn = str(anchor["turn_id"]).strip()
 
-        by_seq: dict[int, Any] = {}
-        owner = snapshot.execute("SELECT card_id FROM activity WHERE seq=?", (seq,)).fetchone() if seq else None
-        card = owner[0] if owner else None
-        if not card and resolved_turn and chat_id:
-            card = (turn_binding.get_card_mapping(snapshot, chat_id, resolved_turn) or {}).get("card_id")
-        if resolved_turn or card:
-            t_rows = snapshot.execute(
-                f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                "WHERE (a.card_id=? OR (a.turn_id=? AND (? IS NULL OR a.card_id IS NULL))) "
-                "AND (? IS NULL OR a.chat_id=?) ORDER BY a.seq DESC LIMIT 250",
-                (card, resolved_turn or None, card, chat_id or None, chat_id or None),
-            ).fetchall()
-            for r in t_rows:
-                by_seq[int(r["seq"])] = r
-            if by_seq:
-                min_seq = min(by_seq)
-                max_seq = max(by_seq)
-                # Include nearby seq window so concurrent gemini_web clone sub-steps & follow-ups fold in,
-                # but bound the window when a turn_id spans thousands of rows across a long session.
-                if max_seq - min_seq <= 160 and (seq is None or min_seq <= int(seq) <= max_seq):
-                    lo, hi = max(0, min_seq - 30), max_seq + 60
-                elif seq is not None:
-                    lo, hi = max(0, int(seq) - 60), int(seq) + 90
-                else:
-                    lo, hi = max(0, max_seq - 120), max_seq + 60
-                near_rows = snapshot.execute(
+            if resolved_card and resolved_card != str(card_id or "").strip():
+                ordered_rows = _query_by_card(resolved_card)
+            elif resolved_turn:
+                ordered_rows = snapshot.execute(
                     f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                    "WHERE a.seq BETWEEN ? AND ? ORDER BY a.seq DESC",
-                    (lo, hi),
+                    "WHERE a.turn_id=? AND (? IS NULL OR a.chat_id=?) ORDER BY a.seq DESC LIMIT 250",
+                    (resolved_turn, chat_id or None, chat_id or None),
                 ).fetchall()
-                for r in near_rows:
-                    by_seq[int(r["seq"])] = r
-        elif seq is not None:
-            near_rows = snapshot.execute(
-                f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                "WHERE a.seq BETWEEN ? AND ? ORDER BY a.seq DESC",
-                (max(0, int(seq) - 80), int(seq) + 80),
-            ).fetchall()
-            for r in near_rows:
-                by_seq[int(r["seq"])] = r
-        else:
-            return [], None
+            elif seq is not None:
+                ordered_rows = snapshot.execute(
+                    f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                    "WHERE a.seq=?",
+                    (int(seq),),
+                ).fetchall()
 
-        if not by_seq:
+        if not ordered_rows:
             return [], None
-        ordered_rows = [by_seq[k] for k in sorted(by_seq, reverse=True)]
         ts_vals: list[float] = []
         for r in ordered_rows:
             if r["started"] is not None:
@@ -1922,8 +1910,8 @@ class Store(NoteRouting):
                     if str(item.get("action") or "") in hidden:
                         continue
                     tid = str(item.get("turnId") or "")
-                    owner = item.get("cardId")
-                    if (tid and tid in arch_cards) or (owner and owner in arch_cards):
+                    owner = str(item.get("cardId") or "").strip()
+                    if owner and owner in arch_cards:
                         continue
                     if owner or tid:
                         seen_turns.add(owner or tid)
@@ -1951,7 +1939,7 @@ class Store(NoteRouting):
         limit: int = 5000,
         snapshot=None,
     ) -> list[dict]:
-        """Indexed fetch of activity rows belonging to archived chats or archived turn IDs."""
+        """Indexed fetch of activity rows belonging to archived chats or archived card IDs."""
         chats = sorted({str(c).strip() for c in (archived_chats or set()) if str(c or "").strip()})
         cards = sorted({str(t).strip() for t in (archived_cards or set()) if str(t or "").strip()})
         if not chats and not cards:
@@ -1965,7 +1953,7 @@ class Store(NoteRouting):
         cols = self._activity_select_cols(include_log)
         cap = max(1, min(10000, int(limit or 5000)))
         by_seq: dict[int, Any] = {}
-        for col, vals in (("chat_id", chats), ("turn_id", cards), ("card_id", cards)):
+        for col, vals in (("chat_id", chats), ("card_id", cards)):
             for i in range(0, len(vals), 400):
                 chunk = vals[i:i + 400]
                 marks = ",".join("?" for _ in chunk)
@@ -1982,7 +1970,7 @@ class Store(NoteRouting):
         *,
         ids: list[str] | None = None,
         chat_id: str | None = None,
-        turn_id: str | None = None,
+        card_id: str | None = None,
     ) -> int:
         """Delete matching rows from activity log (never touches local workspace files)."""
         deleted = 0
@@ -1990,8 +1978,8 @@ class Store(NoteRouting):
             if chat_id:
                 cur = db.execute("DELETE FROM activity WHERE chat_id=?", (str(chat_id),))
                 deleted += int(cur.rowcount or 0)
-            if turn_id:
-                cur = db.execute("DELETE FROM activity WHERE turn_id=?", (str(turn_id),))
+            if card_id:
+                cur = db.execute("DELETE FROM activity WHERE card_id=?", (str(card_id),))
                 deleted += int(cur.rowcount or 0)
             clean_ids = [int(x) for x in (ids or []) if str(x).isdigit()]
             if clean_ids:

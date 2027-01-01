@@ -23,7 +23,6 @@ def _default_state() -> dict[str, Any]:
         "deletedCards": [],
         "chatAliases": {},
         "cardAliases": {},
-        "cardOrgKeyMap": {},
     }
 
 
@@ -59,13 +58,6 @@ def _load_hud_org_locked(directory: Path) -> dict[str, Any]:
                 for mk, mv in mp.items()
                 if str(mk).strip() and str(mv or "").strip()
             }
-    key_map = raw.get("cardOrgKeyMap")
-    if isinstance(key_map, dict):
-        out["cardOrgKeyMap"] = {
-            str(mk).strip(): str(mv).strip()
-            for mk, mv in key_map.items()
-            if str(mk).strip() and str(mv or "").strip()
-        }
     deleted = raw.get("deletedChats")
     if isinstance(deleted, dict):
         out["deletedChats"] = {
@@ -92,43 +84,8 @@ def chat_bucket_key(chat_id: str | None, chat_title: str | None) -> str:
     return "legacy"
 
 
-def card_org_key(card: dict[str, Any], org: dict[str, Any] | None = None) -> str:
-    existing = str(card.get("orgKey") or "").strip()
-    if existing:
-        return existing
-    card_id = str(card.get("id") or "").strip()
-    tid = str(card.get("turnId") or "").strip()
-    if isinstance(org, dict):
-        key_map = org.get("cardOrgKeyMap")
-        if isinstance(key_map, dict):
-            for candidate in (card_id, tid):
-                if candidate:
-                    frozen = str(key_map.get(candidate) or "").strip()
-                    if frozen:
-                        return frozen
-    if tid:
-        return tid
-    return card_id
-
-
-def freeze_card_org_keys(directory: Path, mapping: dict[str, str]) -> dict[str, Any]:
-    """Persist card_id/rid -> legacy orgKey mappings without overwriting already-frozen keys."""
-    clean_entries = {
-        str(k or "").strip(): str(v or "").strip()
-        for k, v in (mapping or {}).items()
-        if str(k or "").strip() and str(v or "").strip()
-    }
-    with _LOCK:
-        data = _load_hud_org_locked(directory)
-        key_map = data.setdefault("cardOrgKeyMap", {})
-        added = 0
-        for k, v in clean_entries.items():
-            if k not in key_map:
-                key_map[k] = v
-                added += 1
-        if added > 0:
-            _save_hud_org_locked(directory, data)
-        return {"ok": True, "added": added, "total": len(key_map)}
+def card_org_key(card: dict[str, Any], _org: dict[str, Any] | None = None) -> str:
+    return str(card.get("cardId") or card.get("id") or "").strip()
 
 
 def rename_hud_item(directory: Path, *, scope: str, key: str, title: str) -> dict[str, Any]:
@@ -165,7 +122,7 @@ def set_hud_archived(directory: Path, *, scope: str, key: str, archived: bool) -
         return {"ok": True, "scope": sc, "key": k, "archived": flag}
 
 
-def mark_hud_deleted(directory: Path, *, scope: str, key: str, extra_card_keys: list[str] | None = None) -> dict[str, Any]:
+def mark_hud_deleted(directory: Path, *, scope: str, key: str) -> dict[str, Any]:
     sc = str(scope or "").strip().lower()
     k = str(key or "").strip()
     if sc not in ("chat", "card") or not k:
@@ -177,12 +134,10 @@ def mark_hud_deleted(directory: Path, *, scope: str, key: str, extra_card_keys: 
             data["archivedChats"] = [x for x in data["archivedChats"] if x != k]
             data["chatAliases"].pop(k, None)
         else:
-            all_keys = [k, *(str(x).strip() for x in (extra_card_keys or []) if str(x).strip())]
-            removed = set(all_keys)
-            data["deletedCards"] = list(dict.fromkeys([*data["deletedCards"], *all_keys]))
-            data["archivedCards"] = [x for x in data["archivedCards"] if x not in removed]
-            for ck in removed:
-                data["cardAliases"].pop(ck, None)
+            if k not in data["deletedCards"]:
+                data["deletedCards"].append(k)
+            data["archivedCards"] = [x for x in data["archivedCards"] if x != k]
+            data["cardAliases"].pop(k, None)
         _save_hud_org_locked(directory, data)
         return {"ok": True, "scope": sc, "key": k}
 
@@ -225,12 +180,11 @@ def apply_hud_org(
         item = dict(raw)
         # Compute stable keys BEFORE applying aliases so keys never drift when renamed
         ckey = chat_bucket_key(item.get("chatId"), item.get("chatTitle"))
-        card_id = str(item.get("id") or "").strip()
-        okey = card_org_key(item, org)
+        okey = card_org_key(item)
 
         if ckey in deleted_chats and _item_timestamp(item) <= deleted_chats[ckey]:
             continue
-        if okey in deleted_cards or (card_id and card_id in deleted_cards):
+        if okey and okey in deleted_cards:
             continue
 
         item["chatKey"] = ckey
@@ -241,16 +195,10 @@ def apply_hud_org(
             alias = chat_aliases[ckey]
             item["chatTitle"] = alias
             item["chatTitleFull"] = alias
-        if okey in card_aliases:
+        if okey and okey in card_aliases:
             item["title"] = card_aliases[okey]
-        elif card_id and card_id in card_aliases:
-            item["title"] = card_aliases[card_id]
 
-        is_arch = (
-            ckey in archived_chats
-            or okey in archived_cards
-            or (card_id and card_id in archived_cards)
-        )
+        is_arch = ckey in archived_chats or (bool(okey) and okey in archived_cards)
         item["archived"] = bool(is_arch)
         if is_arch:
             archived_out.append(item)

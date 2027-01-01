@@ -366,12 +366,16 @@ def format_pilot_guard_watermark(
     codex_auto_call: bool | None = None,
     agy_auto_call: bool | None = None,
     git_auto_commit: bool | None = None,
+    plan_mode: str | None = None,
 ) -> str:
+    pm = str(plan_mode).strip() if plan_mode is not None else ""
     if not codex_enabled and not agy_enabled and not gemini_web_enabled and not copilot_web_enabled:
+        off_segs = ["engines=off"]
         if git_auto_commit is not None:
-            git_tag = "auto" if git_auto_commit else "manual"
-            return f"[PILOT_GUARD | engines=off | gitCommit={git_tag}]"
-        return "[PILOT_GUARD | engines=off]"
+            off_segs.append(f"gitCommit={'auto' if git_auto_commit else 'manual'}")
+        if pm:
+            off_segs.append(f"planMode={pm}")
+        return "[PILOT_GUARD | " + " | ".join(off_segs) + "]"
     segments = []
     for name, enabled, value, auto_call in (
         ("codex", codex_enabled, codex_5h, codex_auto_call),
@@ -413,6 +417,8 @@ def format_pilot_guard_watermark(
         segments.append(f"cwReview={cw_rev_tag}")
     if git_auto_commit is not None:
         segments.append(f"gitCommit={'auto' if git_auto_commit else 'manual'}")
+    if pm:
+        segments.append(f"planMode={pm}")
     return "[PILOT_GUARD | " + " | ".join(segments) + "]"
 
 
@@ -441,6 +447,8 @@ def build_write_tool_pilot_guard(
         changed_files=changed_files,
         diff_lines=diff_lines,
     )
+    from ..plan_gate import get_plan_mode
+
     return format_pilot_guard_watermark(
         codex_enabled=policy.codex_enabled,
         agy_enabled=policy.agy_enabled,
@@ -451,6 +459,7 @@ def build_write_tool_pilot_guard(
         codex_auto_call=policy.codex_auto_call,
         agy_auto_call=policy.agy_auto_call,
         git_auto_commit=policy.git_auto_commit,
+        plan_mode=get_plan_mode(state_dir),
     )
 
 

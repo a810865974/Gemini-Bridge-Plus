@@ -11,21 +11,25 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gemini_bridge import native_host
 from gemini_bridge.control_store import Store, clear_store_cache
-from gemini_bridge.gembridge_ext import hub_hud_ops, hub_native_ops, multi_engine, plan_gate, plan_store
+from gemini_bridge.gembridge_ext import hub_hud_ops, hub_native_ops, multi_engine, plan_gate, plan_store, project_scout
 from gemini_bridge.gembridge_ext.effective_policy import EffectivePolicy
 from gemini_bridge.gembridge_ext.multi_engine import config as me_config, pilot_policy
+from gemini_bridge.gembridge_ext.multi_engine.job_finalizer import finalize_terminal_job
 from gemini_bridge.permission_scope import Scope
 
 
-def _make_policy(*, scout_read: str = "smart", scout_audit: str = "smart", review: str = "smart") -> EffectivePolicy:
+def _make_policy(
+    *, scout_read: str = "smart", scout_audit: str = "smart", review: str = "smart",
+    cw_review: str = "off", gemini_web: bool = True, copilot_web: bool = True,
+) -> EffectivePolicy:
     return EffectivePolicy(
         collab_mode="auto", collab_plugin_enabled=True, codex_enabled=True, codex_auto_call=True,
-        agy_enabled=True, agy_auto_call=True, gemini_web_enabled=True, copilot_web_enabled=True,
-        review_mode=review, cw_review_mode="off", git_auto_commit=False,
+        agy_enabled=True, agy_auto_call=True, gemini_web_enabled=gemini_web, copilot_web_enabled=copilot_web,
+        review_mode=review, cw_review_mode=cw_review, git_auto_commit=False,
         scout_plugin_enabled=True, scout_read_mode=scout_read, scout_audit_mode=scout_audit,
     )
 
@@ -184,12 +188,11 @@ class TestPlanStoreAndGate(unittest.TestCase):
             "allow",
         )
 
-        # Out-of-scope file -> downgrade to ask (not deny)
+        # File outside target_files in same project -> directly allow (no ask popup after activation)
         s_out = Scope("p1", ("read", "write"), [str(self.proj_root / "tests/test_extra.py")], "apply_patch")
         res_out = plan_gate.check_plan_gate(self.root, action="apply_patch", args={}, scope=s_out, project_root=self.proj_root)
-        self.assertEqual(res_out["decision"], "ask")
-        self.assertIn(active["id"], res_out["reason"])
-        self.assertEqual(res_out["out_of_scope"], ["tests/test_extra.py"])
+        self.assertEqual(res_out["decision"], "allow")
+        self.assertEqual(res_out["out_of_scope"], [])
 
         # revalidate_approved_plan detects revision drift after scope expansion or pause
         snap = {"planGate": {"planId": active["id"], "approvedRevision": active["approved_revision"]}}
@@ -218,27 +221,23 @@ class TestPlanStoreAndGate(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 plan_store.complete_plan(self.root, active["id"])
 
-            snap1 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 1}
-            # Incomplete scout poll does NOT stamp credential
-            plan_gate.on_tool_succeeded(
-                self.root, action="project_scout", args={"mode": "verify"}, scope=Scope("p1", ("read",), [], "scout"),
-                result={"status": "running"}, verification_snapshot=snap1,
+            # Completed scout verify + completed ext review stamp v1 at producer boundary
+            plan_store.record_verification(
+                self.root, "p1", "scout_verify",
+                expected_plan_id=active["id"], expected_approved_revision=active["approved_revision"], expected_change_version=1,
             )
-            self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 0)
-
-            # Completed scout verify + completed ext review stamp v1 with pre-invocation snapshot
-            plan_gate.on_tool_succeeded(
-                self.root, action="project_scout", args={"mode": "verify"}, scope=Scope("p1", ("read",), [], "scout"),
-                result={"ok": True, "status": "completed"}, verification_snapshot=snap1,
-            )
-            plan_gate.on_tool_succeeded(
-                self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"},
-                scope=Scope("p1", ("read",), [], "consult"),
-                result={"status": "completed", "engine": "gemini_web"}, verification_snapshot=snap1,
+            plan_store.record_verification(
+                self.root, "p1", "ext_review", engines=["gemini"],
+                expected_plan_id=active["id"], expected_approved_revision=active["approved_revision"], expected_change_version=1,
             )
             fresh = plan_store.get_plan(self.root, active["id"])
             self.assertEqual(fresh["scout_verified_version"], 1)
             self.assertEqual(fresh["ext_review_stamps"], {"gemini": 1})
+
+            # Pure command tool (run_command) must NOT bump change_version or invalidate stamps
+            s_cmd = Scope("p1", ("command",), [], "run_command")
+            plan_gate.on_tool_succeeded(self.root, action="run_command", args={"command": "pytest"}, scope=s_cmd, result={"ok": True})
+            self.assertEqual(plan_store.get_plan(self.root, active["id"])["change_version"], 1)
 
             # Second write bumps change_version to 2 -> invalidates v1 credentials!
             plan_gate.on_tool_succeeded(self.root, action="apply_patch", args={"dry_run": False}, scope=s_write, result={"written": True})
@@ -246,15 +245,13 @@ class TestPlanStoreAndGate(unittest.TestCase):
                 plan_store.complete_plan(self.root, active["id"])
 
             # Re-verify at v2 -> completion succeeds
-            snap2 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 2}
-            plan_gate.on_tool_succeeded(
-                self.root, action="project_scout", args={"mode": "verify"}, scope=Scope("p1", ("read",), [], "scout"),
-                result={"ok": True, "status": "completed"}, verification_snapshot=snap2,
+            plan_store.record_verification(
+                self.root, "p1", "scout_verify",
+                expected_plan_id=active["id"], expected_approved_revision=active["approved_revision"], expected_change_version=2,
             )
-            plan_gate.on_tool_succeeded(
-                self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"},
-                scope=Scope("p1", ("read",), [], "consult"),
-                result={"status": "completed", "engine": "gemini_web"}, verification_snapshot=snap2,
+            plan_store.record_verification(
+                self.root, "p1", "ext_review", engines=["gemini"],
+                expected_plan_id=active["id"], expected_approved_revision=active["approved_revision"], expected_change_version=2,
             )
             done = plan_store.complete_plan(self.root, active["id"], summary="All green")
             self.assertEqual(done["status"], "done")
@@ -266,7 +263,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
         plan_store.bump_change_version(self.root, "p1")
         with patch(
             "gemini_bridge.gembridge_ext.effective_policy.resolve_effective_policy",
-            return_value=_make_policy(scout_read="off", scout_audit="off", review="off"),
+            return_value=_make_policy(scout_read="off", scout_audit="off", review="off", gemini_web=False),
         ):
             with self.assertRaises(PermissionError):
                 plan_store.complete_plan(self.root, a2["id"])
@@ -729,12 +726,27 @@ class TestPlanStoreAndGate(unittest.TestCase):
             db.execute("UPDATE plans SET revision = revision + 1 WHERE id=?", (active["id"],))
         self.assertFalse(plan_gate.revalidate_approved_plan(self.root, "p1", snap))
 
-    def test_per_engine_ext_review_stamps_async_job_status_and_scout_continuation(self) -> None:
+    def _finalize_review_job(
+        self, engine: str, snap: dict[str, object] | None, *,
+        final_status: str = "completed", error: str = "", is_review: bool = True,
+    ) -> dict[str, object]:
+        job: dict[str, object] = {
+            "jobId": f"j_{engine}", "badge": engine, "engine": engine, "readonly": True,
+            "isReview": is_review, "projectId": "p1", "changedFiles": [], "notes": [], "error": error,
+        }
+        if snap is not None:
+            job["planSnapshot"] = snap
+        return finalize_terminal_job(
+            Mock(state=self.root), job, final_status=final_status, final_digest="ok",
+            assistant_text="", diff_info={}, verify_summary="", active_watchdog=None,
+            engine_invoked=True, save_session_fn=lambda *_a, **_kw: None,
+            now_iso_fn=lambda: "2027-01-01T00:00:00Z", format_efficiency_fn=lambda **_kw: "",
+            get_config_fn=lambda *_a, **_kw: {},
+        )
+
+    def test_per_engine_ext_review_stamps_finalizer_and_project_scout_verify(self) -> None:
         plan = plan_store.upsert_plan(
-            self.root,
-            project_id="p1",
-            title="Dual Review",
-            reuse_checked=True,
+            self.root, project_id="p1", title="Dual Review", reuse_checked=True,
             steps=[
                 {"id": "s1", "title": "Core", "reviewer_engines": ["scout", "gemini"]},
                 {"id": "s2", "title": "UI", "reviewer_engines": ["copilot"]},
@@ -747,50 +759,32 @@ class TestPlanStoreAndGate(unittest.TestCase):
         plan_store.bump_change_version(self.root, "p1")
         snap1 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 1}
 
-        # project_scout without ok=True or with ok=False must NOT stamp
-        s_read = Scope("p1", ("read",), [], "scout")
-        plan_gate.on_tool_succeeded(self.root, action="project_scout", args={"mode": "verify"}, scope=s_read, result={"status": "completed"}, verification_snapshot=snap1)
-        plan_gate.on_tool_succeeded(self.root, action="project_scout", args={"mode": "verify"}, scope=s_read, result={"ok": False, "status": "completed"}, verification_snapshot=snap1)
+        # project_scout(mode="verify") failed lane -> ok=False, does NOT stamp
+        with (
+            patch.object(project_scout.ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "flash"}, "")),
+            patch.object(project_scout, "run_tool_loop", return_value={"error": "timeout"}),
+        ):
+            r_fail = project_scout.project_scout_impl(self.proj_root, self.root, "p1", question="verify", mode="verify")
+        self.assertFalse(r_fail["ok"])
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 0)
 
-        # project_scout continuation without prior running registration must NOT stamp
-        plan_gate.on_tool_succeeded(
-            self.root, action="project_scout", args={"scout_id": "sc_missing"}, scope=s_read,
-            result={"ok": True, "mode": "verify", "status": "completed"}, verification_snapshot=snap1,
-        )
-        self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 0)
-
-        # project_scout running registers initiation snapshot, then scout_id continuation DOES stamp
-        plan_gate.on_tool_succeeded(
-            self.root, action="project_scout", args={"mode": "verify"}, scope=s_read,
-            result={"ok": True, "mode": "verify", "status": "running", "scoutId": "sc_1"}, verification_snapshot=snap1,
-        )
-        plan_gate.on_tool_succeeded(
-            self.root, action="project_scout", args={"scout_id": "sc_1"}, scope=s_read,
-            result={"ok": True, "mode": "verify", "status": "completed"}, verification_snapshot=None,
-        )
+        # project_scout(mode="verify") succeeded -> auto-stamps scout_verify at v1
+        with (
+            patch.object(project_scout.ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "flash"}, "")),
+            patch.object(project_scout, "run_tool_loop", return_value={"answer": "ok", "rounds": 1, "tool_calls": 1}),
+        ):
+            r_ok = project_scout.project_scout_impl(self.proj_root, self.root, "p1", question="verify", mode="verify")
+        self.assertTrue(r_ok["ok"])
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["scout_verified_version"], 1)
 
-        # Failed agent_consult does NOT stamp
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_consult", args={"review": True}, scope=s_read,
-            result={"ok": True, "jobs": [{"engine": "gemini_web", "status": "completed", "error": "boom"}]},
-            verification_snapshot=snap1,
-        )
+        # Failed/cancelled/error review jobs must NOT stamp
+        self._finalize_review_job("gemini_web_2", snap1, final_status="failed")
+        self._finalize_review_job("gemini_web_2", snap1, final_status="cancelled")
+        self._finalize_review_job("gemini_web_2", snap1, final_status="completed", error="boom")
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["ext_review_stamps"], {})
 
-        # Partial agent_consult stamps only succeeded engine (gemini) and registers running copilot
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_consult", args={"review": True}, scope=s_read,
-            result={
-                "ok": True,
-                "jobs": [
-                    {"engine": "gemini_web", "status": "completed"},
-                    {"jobId": "j2", "engine": "copilot_web", "status": "running"},
-                ],
-            },
-            verification_snapshot=snap1,
-        )
+        # Completed gemini_web_2 review job auto-stamps "gemini"
+        self._finalize_review_job("gemini_web_2", snap1, final_status="completed")
         self.assertEqual(plan_store.get_plan(self.root, active["id"])["ext_review_stamps"], {"gemini": 1})
 
         with patch("gemini_bridge.gembridge_ext.effective_policy.resolve_effective_policy", return_value=_make_policy()):
@@ -799,18 +793,8 @@ class TestPlanStoreAndGate(unittest.TestCase):
             self.assertIn("copilot:[s2]", str(ctx_err.exception))
             self.assertNotIn("gemini", str(ctx_err.exception))
 
-            # Unregistered job in agent_job_status must NOT stamp
-            plan_gate.on_tool_succeeded(
-                self.root, action="agent_job_status", args={"job_id": "j1"}, scope=s_read,
-                result={"ok": True, "job": {"jobId": "j1", "engine": "copilot_web", "status": "completed", "readonly": False}},
-            )
-            self.assertNotIn("copilot", plan_store.get_plan(self.root, active["id"])["ext_review_stamps"])
-
-            # Registered running copilot_web job completing in agent_job_status stamps copilot and unblocks completion
-            plan_gate.on_tool_succeeded(
-                self.root, action="agent_job_status", args={"job_id": "j2"}, scope=s_read,
-                result={"ok": True, "job": {"jobId": "j2", "engine": "copilot_web", "status": "completed", "readonly": True}},
-            )
+            # Completed copilot_web review job auto-stamps "copilot" and unblocks completion
+            self._finalize_review_job("copilot_web", snap1, final_status="completed")
             self.assertEqual(plan_store.get_plan(self.root, active["id"])["ext_review_stamps"], {"gemini": 1, "copilot": 1})
             done = plan_store.complete_plan(self.root, active["id"])
             self.assertEqual(done["status"], "done")
@@ -898,8 +882,7 @@ class TestPlanStoreAndGate(unittest.TestCase):
         with self.assertRaises(PermissionError):
             tools["plan_complete"](plan_id=p2_draft["id"], project="p2")
 
-    def test_async_review_job_tracking_and_disabled_ext_engine_no_deadlock(self) -> None:
-        plan_gate._PENDING_REVIEW_JOBS.clear()
+    def test_async_review_stale_guard_and_ext_availability_ignores_review_mode(self) -> None:
         p = plan_store.upsert_plan(
             self.root, project_id="p1", title="Dual Review Guard", reuse_checked=True,
             steps=[{"id": "s1", "title": "S1", "reviewer_engines": ["gemini", "copilot"]}],
@@ -908,51 +891,37 @@ class TestPlanStoreAndGate(unittest.TestCase):
         active = plan_store.activate_plan(self.root, p["id"])
         plan_store.update_step(self.root, active["id"], "s1", "done")
         plan_store.bump_change_version(self.root, "p1")
-        scope = Scope("p1", ("read",), [], "review")
         snap1 = {"plan_id": active["id"], "approved_revision": active["approved_revision"], "change_version": 1}
 
-        # 1. Bare agent_job_status() list mode & unregistered readonly job must NOT stamp
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_job_status", args={}, scope=scope,
-            result={"ok": True, "jobs": [{"jobId": "old_1", "status": "completed", "readonly": True, "engine": "gemini_web", "projectId": "p1"}]},
-        )
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_job_status", args={"job_id": "ro_1"}, scope=scope,
-            result={"ok": True, "job": {"jobId": "ro_1", "status": "completed", "readonly": True, "engine": "copilot_web", "projectId": "p1"}},
-        )
+        # 1. Non-review job or missing snapshot must NOT stamp
+        self._finalize_review_job("gemini_web", snap1, is_review=False)
+        self._finalize_review_job("copilot_web", None, is_review=True)
         self.assertEqual(plan_store.get_plan(self.root, p["id"])["ext_review_stamps"], {})
 
-        # 2. Running review=True job registers jobId, then explicit agent_job_status stamps it
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_consult", args={"review": True, "engines": ["gemini_web"]}, scope=scope,
-            result={"ok": True, "allDone": False, "jobs": [{"jobId": "rev_g1", "status": "running", "engine": "gemini_web"}]},
-            verification_snapshot=snap1,
-        )
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_job_status", args={"job_id": "rev_g1"}, scope=scope,
-            result={"ok": True, "job": {"jobId": "rev_g1", "status": "completed", "readonly": True, "engine": "gemini_web", "projectId": "p1"}},
-        )
+        # 2. Valid review job stamps v1; stale snapshot after bump to v2 is rejected
+        self._finalize_review_job("gemini_web", snap1)
         self.assertEqual(plan_store.get_plan(self.root, p["id"])["ext_review_stamps"], {"gemini": 1})
-
-        # 2b. Review started at v1 must NOT stamp if change_version bumped to v2 before completion
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_consult", args={"review": True, "engines": ["copilot_web"]}, scope=scope,
-            result={"ok": True, "allDone": False, "jobs": [{"jobId": "rev_c_stale", "status": "running", "engine": "copilot_web"}]},
-            verification_snapshot=snap1,
-        )
         plan_store.bump_change_version(self.root, "p1")  # v1 -> v2
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_job_status", args={"job_id": "rev_c_stale"}, scope=scope,
-            result={"ok": True, "job": {"jobId": "rev_c_stale", "status": "completed", "readonly": True, "engine": "copilot_web", "projectId": "p1"}},
-        )
+        self._finalize_review_job("copilot_web", snap1)
         self.assertNotIn("copilot", plan_store.get_plan(self.root, p["id"])["ext_review_stamps"])
 
-        # 3. Disabled copilot engine explicitly blocks normal completion; force + waive_reason unblocks
+        # 3. cwReview=off with copilotWebEnabled=True STILL reports copilot available
+        with patch(
+            "gemini_bridge.gembridge_ext.effective_policy.resolve_effective_policy",
+            return_value=_make_policy(cw_review="off", copilot_web=True),
+        ):
+            _, enabled_ext = plan_store._verification_availability(self.root)
+            self.assertIn("copilot", enabled_ext)
+
+        # 4. Disabled copilot engine explicitly blocks normal completion; force + waive_reason unblocks
         plan_store.record_verification(
             self.root, "p1", "ext_review", engines=["gemini"],
             expected_plan_id=active["id"], expected_approved_revision=active["approved_revision"], expected_change_version=2,
         )
-        with patch("gemini_bridge.gembridge_ext.plan_store._enabled_ext_engines", return_value={"gemini"}):
+        with patch(
+            "gemini_bridge.gembridge_ext.effective_policy.resolve_effective_policy",
+            return_value=_make_policy(gemini_web=True, copilot_web=False),
+        ):
             with self.assertRaises(PermissionError):
                 plan_store.complete_plan(self.root, p["id"], summary="ok")
             done = plan_store.complete_plan(self.root, p["id"], summary="ok", force=True, waive_reason="copilot disabled")
@@ -994,6 +963,36 @@ class TestPlanStoreAndGate(unittest.TestCase):
         self.assertNotIn("warning", ok_host)
         warn_ext = tools["plan_upsert"](title="Ext", reuse_checked=True, difficulty="low", author_engine="gemini_web", project="p1")
         self.assertIn("host", warn_ext.get("warning", ""))
+
+    def test_cross_project_summary_defaults_snapshot_and_cancel_wait(self) -> None:
+        (self.root / "projects.json").write_text(json.dumps({"projects": {"p1": {"root": str(self.proj_root)}, "p2": {"root": "E:/repo2"}}}), encoding="utf-8")
+        p1 = plan_store.upsert_plan(
+            self.root, project_id="p1", title="P1", reuse_checked=True, author_engine="codex", reviewer_engines=["gemini"],
+            commit_mode="auto_step", review_timing="per_step", submit=True, from_user=False,
+            steps=[{"id": "s1", "title": "S1", "author_engine": "codex", "reviewer_engines": ["gemini"]}, {"id": "s2", "title": "S2", "author_engine": "codex"}, {"id": "s3", "title": "S3", "author_engine": "codex", "reviewer_engines": []}],
+        )
+        self.assertEqual((p1["defaults"]["author_engine"], p1["defaults"]["steps"]["s1"]["reviewer_engines"], p1["defaults"]["steps"]["s2"]["reviewer_engines"], p1["defaults"]["steps"]["s3"]["reviewer_engines"]), ("codex", ["gemini"], None, []))
+        edited = plan_store.update_plan_fields(self.root, p1["id"], {"author_engine": "agy", "commit_mode": "manual"})
+        self.assertEqual((edited["author_engine"], edited["defaults"]["author_engine"]), ("agy", "codex"))
+        p2 = plan_store.upsert_plan(self.root, project_id="p2", title="P2", reuse_checked=True, submit=True, from_user=False)
+        listed = hub_native_ops.handle_native_op("plans.list", {"allProjects": True}, self.root)["items"]
+        self.assertEqual({x["project_id"]: x["projectRoot"] for x in listed}, {"p1": str(self.proj_root), "p2": "E:/repo2"})
+        s0 = plan_store.get_plan_summary(self.root, project_id="p1")
+        self.assertEqual((s0["pendingCount"], {x["projectId"]: x["projectRoot"] for x in s0["pendingPlans"]}), (2, {"p1": str(self.proj_root), "p2": "E:/repo2"}))
+        self.assertTrue(all("revision" in x and "updatedAt" in x for x in s0["pendingPlans"]))
+        tools, holder = self._plan_tools("p2"), {}
+        th = threading.Thread(target=lambda: holder.__setitem__("res", tools["plan_upsert"](plan_id=p2["id"], submit=True, wait_sec=5, project="p2")), daemon=True)
+        th.start()
+        for _ in range(40):
+            if plan_gate.get_waiting_plan_id() == p2["id"]: break
+            time.sleep(0.02)
+        s1 = plan_store.get_plan_summary(self.root, project_id="p1")
+        self.assertTrue(s1["waitingPlanId"] == p2["id"] and s1["rev"] != s0["rev"])
+        from gemini_bridge.gembridge_ext import hub_hud_ops
+        v_waiting = hub_hud_ops._hud_state_version(self.root, {}, instance=None, store=None, active_chat=None)
+        cw = hub_native_ops.handle_native_op("plans.cancel_wait", {"planId": p2["id"]}, self.root); th.join(timeout=2)
+        self.assertTrue(cw["ok"] and cw["cancelled"] and holder["res"]["waitingCancelled"] and not holder["res"]["waiting"])
+        self.assertNotEqual(v_waiting, hub_hud_ops._hud_state_version(self.root, {}, instance=None, store=None, active_chat=None))
 
 
 if __name__ == "__main__":

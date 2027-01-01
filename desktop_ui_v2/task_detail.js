@@ -173,12 +173,26 @@
       try { Promise.resolve(api()?.save_console_settings?.({ taskDetailDiffMode: clean })).catch(() => {}); } catch {}
     }
   }
-  async function syncSavedTaskDetailPrefs() {
+  async function syncSavedConsoleSettings() {
     try {
+      const snapTheme = localStorage.getItem("gb_plus_theme");
+      const snapAnim = localStorage.getItem("gb_plus_anim_prefs");
       const snapFilter = localStorage.getItem(FILE_FILTER_STORAGE_KEY);
       const snapDiff = localStorage.getItem("gb_plus_diff_mode");
       const settings = await api()?.get_console_settings?.();
       if (!settings?.ok) return;
+      if (settings.theme && snapTheme === localStorage.getItem("gb_plus_theme")) {
+        localStorage.setItem("gb_plus_theme", settings.theme);
+        applyTheme();
+      }
+      if (settings.animationPrefs && snapAnim === localStorage.getItem("gb_plus_anim_prefs")
+          && typeof window.GBUiCommon?.applyAnimPrefs === "function") {
+        const nextAnim = typeof window.GBUiCommon.clampAnimPrefs === "function"
+          ? window.GBUiCommon.clampAnimPrefs(settings.animationPrefs)
+          : settings.animationPrefs;
+        localStorage.setItem("gb_plus_anim_prefs", JSON.stringify(nextAnim));
+        window.GBUiCommon.applyAnimPrefs(nextAnim);
+      }
       if (settings.taskDetailFileFilter && typeof settings.taskDetailFileFilter === "object"
           && snapFilter === localStorage.getItem(FILE_FILTER_STORAGE_KEY)) {
         const next = {
@@ -220,7 +234,7 @@
     selectedView: "overview", // overview, chat, file:<idx>, livefile:<idx>, histfile:<idx>
   };
 
-  const { esc, api, toast, fmtFullTime: formatLocalTime, fmtTok, applyTheme, syncSavedTheme, showConfirm, createTranslator } = window.GBUiCommon;
+  const { esc, api, toast, fmtFullTime: formatLocalTime, fmtTok, applyTheme, showConfirm, createTranslator } = window.GBUiCommon;
   const t = createTranslator(TD_I18N, () => state.lang);
   const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("td.bridgeNotReady"));
 
@@ -1215,7 +1229,7 @@
       prepareTaskSwitch(taskId);
     }
     const mainEl = document.getElementById("td-main");
-    if (/^(?:ops_|activity:\d+$|job:.+)/.test(String(taskId || ""))) {
+    if (/^(?:ops_|card_|activity:\d+$|job:.+)/.test(String(taskId || ""))) {
       const previous = keepSelection ? state.card : null;
       const jobIds = [...new Set((previous?.steps || [])
         .map((step) => step.jobId || step.jobRef?.jobId).filter(Boolean))];
@@ -1595,8 +1609,7 @@
 
   async function boot() {
     applyTheme();
-    syncSavedTheme();
-    syncSavedTaskDetailPrefs();
+    syncSavedConsoleSettings();
     bindEvents();
     applyLanguage(state.lang, { render: false });
     const isPrewarm = new URLSearchParams(window.location.search).get("prewarm") === "1";

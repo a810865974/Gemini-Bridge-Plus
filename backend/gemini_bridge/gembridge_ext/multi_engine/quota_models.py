@@ -234,6 +234,7 @@ class QuotaModelsManager:
     def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
         c = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._state, include_env=False)
         q = self._mgr._get_latest_5h_quotas() if self._mgr is not None else self.get_latest_5h_quotas()
+        pm = str(c.get("planMode") or "off").strip().lower()
         return format_pilot_guard_watermark(
             codex_5h=q.get("codex"), agy_5h=q.get("agy"), web_5h=q.get("gemini_web"),
             codex_enabled=bool(c.get("codexEnabled", True)), agy_enabled=bool(c.get("agyEnabled", True)),
@@ -243,6 +244,7 @@ class QuotaModelsManager:
             copilot_closed_loop_review=c.get("copilotWebClosedLoopReview", "smart"),
             codex_auto_call=bool(c.get("codexAutoCall", True)), agy_auto_call=bool(c.get("agyAutoCall", True)),
             git_auto_commit=bool(c.get("gitAutoCommit", False)),
+            plan_mode=pm if pm in ("off", "major", "strict") else "off",
         )
 
     def merge_quota_snapshot(

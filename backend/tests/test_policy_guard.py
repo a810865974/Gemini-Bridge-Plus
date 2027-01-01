@@ -12,8 +12,11 @@ from gemini_bridge.gembridge_ext.multi_engine.config import (
 )
 from gemini_bridge.gembridge_ext.multi_engine.pilot_policy import (
     build_policy_constraint_line,
+    build_write_tool_pilot_guard,
     format_pilot_guard_watermark,
 )
+from gemini_bridge.gembridge_ext.multi_engine.codex_rpc import _build_codex_spawn_env
+from gemini_bridge.gembridge_ext.multi_engine.quota_models import QuotaModelsManager
 
 
 class TestPolicyGuard(unittest.TestCase):
@@ -162,6 +165,50 @@ class TestPolicyGuard(unittest.TestCase):
         self.assertIn("外审=关", r3["dispatchReminder"])
         self.assertIn("自动提交=开", r3["dispatchReminder"])
         self.assertIn("gitCommit=auto", r3["pilotGuard"])
+
+    def test_pilot_guard_includes_realtime_plan_mode(self) -> None:
+        self.assertNotIn("planMode=", format_pilot_guard_watermark(codex_5h=80))
+        self.assertIn("planMode=strict", format_pilot_guard_watermark(codex_5h=80, plan_mode="strict"))
+        self.assertEqual(
+            format_pilot_guard_watermark(
+                codex_enabled=False, agy_enabled=False, gemini_web_enabled=False,
+                copilot_web_enabled=False, git_auto_commit=False, plan_mode="major",
+            ),
+            "[PILOT_GUARD | engines=off | gitCommit=manual | planMode=major]",
+        )
+        qm = QuotaModelsManager(state=self.state)
+        save_multi_engine_config(self.state, {"planMode": "off"})
+        self.assertIn("planMode=off", build_write_tool_pilot_guard(self.state))
+        self.assertIn("planMode=off", qm.get_pilot_guard_watermark())
+
+        save_multi_engine_config(self.state, {"planMode": "strict"})
+        self.assertIn("planMode=strict", build_write_tool_pilot_guard(self.state))
+        self.assertIn("planMode=strict", qm.get_pilot_guard_watermark())
+
+    def test_codex_spawn_env_appends_safe_directory_idempotently(self) -> None:
+        env_empty = _build_codex_spawn_env({})
+        self.assertEqual(env_empty["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env_empty["GIT_CONFIG_KEY_0"], "safe.directory")
+        self.assertEqual(env_empty["GIT_CONFIG_VALUE_0"], "*")
+
+        existing = {
+            "PATH": "/usr/bin",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "core.autocrlf",
+            "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "user.name",
+            "GIT_CONFIG_VALUE_1": "tester",
+        }
+        appended = _build_codex_spawn_env(existing)
+        self.assertEqual(appended["GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(appended["GIT_CONFIG_KEY_0"], "core.autocrlf")
+        self.assertEqual(appended["GIT_CONFIG_KEY_1"], "user.name")
+        self.assertEqual(appended["GIT_CONFIG_KEY_2"], "safe.directory")
+        self.assertEqual(appended["GIT_CONFIG_VALUE_2"], "*")
+
+        # Idempotent when safe.directory=* already present
+        again = _build_codex_spawn_env(appended)
+        self.assertEqual(again["GIT_CONFIG_COUNT"], "3")
 
 
 if __name__ == "__main__":

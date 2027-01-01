@@ -49,10 +49,19 @@
       lastSummaryRev: "",
       doneExpanded: false,
       quickFocused: false,
-      loadedProject: "",
+      loadedOnce: false,
       configLoaded: false,
       loadGen: 0,
     };
+
+    function syncAnimOffAttr() {
+      try {
+        const prefs = window.GBUiCommon?.readAnimPrefs?.();
+        const off = Boolean(prefs && Number(prefs.enterMs) === 0 && Number(prefs.viewMs) === 0);
+        if (off) document.documentElement?.setAttribute("data-anim-off", "1");
+        else document.documentElement?.removeAttribute("data-anim-off");
+      } catch (_) {}
+    }
 
     function getActiveTab() {
       return pState.activeTab;
@@ -101,25 +110,23 @@
       if (plansPane) plansPane.classList.toggle("active", pState.activeTab === "plans");
     }
 
-    function renderPendingStrip() {
+    function syncPendingBadge() {
       const sum = pState.planSummary;
-      const pending = Array.isArray(sum?.pendingPlans) ? sum.pendingPlans : [];
-      const strip = document.getElementById("hud-plan-pending-strip");
-      if (!strip) return;
-      if (!pending.length) {
-        strip.classList.add("hidden");
-        strip.innerHTML = "";
-        return;
+      const pendingCount = Number.isFinite(Number(sum?.pendingCount))
+        ? Math.max(0, Number(sum.pendingCount))
+        : (Array.isArray(sum?.pendingPlans) ? sum.pendingPlans.length : 0);
+      const badge = document.getElementById("hud-plan-pending-badge");
+      if (badge) {
+        if (pendingCount > 0) {
+          badge.textContent = pendingCount > 99 ? "99+" : String(pendingCount);
+          badge.classList.remove("hidden");
+          badge.setAttribute("title", `${pendingCount} 项待审批规划`);
+        } else {
+          badge.textContent = "";
+          badge.classList.add("hidden");
+          badge.removeAttribute("title");
+        }
       }
-      strip.classList.remove("hidden");
-      strip.innerHTML = pending
-        .map((item) => `
-          <div class="hud-plan-pending-row" data-plan-jump="${esc(item.id)}" data-plan-proj="${esc(item.projectId || "")}">
-            <span class="hud-plan-pending-tag">待审</span>
-            <span class="hud-plan-pending-title">${esc(item.title || item.id)}</span>
-            <button type="button" class="btn btn-primary btn-xs">审批</button>
-          </div>`)
-        .join("");
     }
 
     async function openPlanDetailWindow(planId) {
@@ -194,6 +201,8 @@
       const doneCnt = steps.filter((s) => s && s.status === "done").length;
       const inProg = steps.find((s) => s && s.status === "in_progress");
       const interrupted = plan.status === "active" && Boolean(inProg && String(inProg.note || "").startsWith("[中断"));
+      const waitingId = String(pState.planSummary?.waitingPlanId || "").trim();
+      const isWaiting = Boolean(waitingId && plan.id === waitingId && plan.status !== "active");
       const commitTxt = COMMIT_LABELS[plan.commit_mode] || "手动提交";
       const reuseTitle = plan.reuse_checked
         ? `已查证记忆/框架${plan.reuse_note ? `：${plan.reuse_note}` : ""}`
@@ -202,26 +211,41 @@
         ? `<span class="plan-pill ok" title="${esc(reuseTitle)}">✓已查证</span>`
         : `<span class="plan-pill warn" title="${esc(reuseTitle)}">!未查证</span>`;
 
+      const titleText = String(plan.title || plan.id || "未命名规划");
+      const projId = String(plan.project_id || "").trim();
+      const projRoot = String(plan.projectRoot || "").trim();
+      const tipLines = [titleText];
+      if (projId) tipLines.push(`项目：${projId}`);
+      if (projRoot) tipLines.push(`路径：${projRoot}`);
+      const titleTip = tipLines.join("\n");
+
+      const stopBtn = isWaiting
+        ? `<button type="button" class="btn btn-danger-soft btn-xs plan-act-btn" data-plan-stop-wait="${esc(plan.id)}" title="打断主控等待审批">停止</button>`
+        : "";
       const quickBtn = interrupted
-        ? `<button type="button" class="btn btn-secondary btn-xs plan-icon-btn" data-plan-resume="${esc(plan.id)}" title="复制续做提示词">续做</button>`
+        ? `<button type="button" class="btn btn-secondary btn-xs plan-act-btn plan-icon-btn" data-plan-resume="${esc(plan.id)}" title="复制续做提示词">续做</button>`
         : plan.status === "draft"
-          ? `<button type="button" class="btn btn-secondary btn-xs plan-icon-btn" data-plan-refine="${esc(plan.id)}" title="复制给主控细化">细化</button>`
+          ? `<button type="button" class="btn btn-secondary btn-xs plan-act-btn plan-icon-btn" data-plan-refine="${esc(plan.id)}" title="复制给主控细化">细化</button>`
           : "";
 
       return `
-        <article class="plan-card is-${esc(plan.status)}${interrupted ? " is-interrupted" : ""}" data-plan-id="${esc(plan.id)}">
+        <article class="plan-card is-${esc(plan.status)}${isWaiting ? " is-waiting" : ""}${interrupted ? " is-interrupted" : ""}" data-plan-id="${esc(plan.id)}">
           <div class="plan-card-row1">
             <span class="plan-st-ico ${meta.cls}" title="${esc(meta.label)}" aria-label="${esc(meta.label)}">${meta.svg}</span>
-            <span class="tl-card-title" title="${esc(plan.title || plan.id)}">${esc(plan.title || "未命名规划")}</span>
-            <div class="plan-card-btns">
-              ${quickBtn}
-              <button type="button" class="btn btn-secondary btn-xs" data-plan-detail="${esc(plan.id)}">详情</button>
-            </div>
+            <span class="tl-card-title" title="${esc(titleTip)}">${esc(plan.title || "未命名规划")}</span>
           </div>
-          <div class="plan-pills plan-meta-pills">
-            ${reusePill}
-            <span class="plan-pill">${esc(commitTxt)}</span>
-            ${steps.length ? `<span class="plan-pill">${doneCnt}/${steps.length}</span>` : ""}
+          <div class="plan-meta-row">
+            <div class="plan-pills plan-meta-pills">
+              ${isWaiting ? '<span class="plan-pill is-waiting">待确认</span>' : ""}
+              ${reusePill}
+              <span class="plan-pill">${esc(commitTxt)}</span>
+              ${steps.length ? `<span class="plan-pill">${doneCnt}/${steps.length}</span>` : ""}
+            </div>
+            <div class="plan-card-btns">
+              ${stopBtn}
+              ${quickBtn}
+              <button type="button" class="btn btn-secondary btn-xs plan-act-btn" data-plan-detail="${esc(plan.id)}">详情</button>
+            </div>
           </div>
           ${renderStageBlocks(plan)}
         </article>`;
@@ -235,16 +259,22 @@
 
       const items = pState.plans || [];
       if (!items.length) {
-        box.innerHTML = '<div class="empty-state">当前项目暂无规划。在上方输入想法回车即可存草稿，或让主控提交规划审批。</div>';
+        box.innerHTML = '<div class="empty-state">暂无规划。在上方输入想法回车即可存草稿，或让主控提交规划审批。</div>';
         return;
       }
+      const waitingId = String(pState.planSummary?.waitingPlanId || "").trim();
+      const waiting = waitingId ? items.filter((p) => p.id === waitingId && p.status !== "active") : [];
       const active = items.filter((p) => p.status === "active");
-      const pending = items.filter((p) => p.status === "pending_approval");
-      const drafts = items.filter((p) => p.status === "draft");
-      const paused = items.filter((p) => p.status === "paused");
-      const done = items.filter((p) => p.status === "done");
+      const pinnedIds = new Set([...waiting.map((p) => p.id), ...active.map((p) => p.id)]);
+      const pending = items.filter((p) => !pinnedIds.has(p.id) && p.status === "pending_approval");
+      const drafts = items.filter((p) => !pinnedIds.has(p.id) && p.status === "draft");
+      const paused = items.filter((p) => !pinnedIds.has(p.id) && p.status === "paused");
+      const done = items.filter((p) => !pinnedIds.has(p.id) && p.status === "done");
 
       const parts = [];
+      if (waiting.length) {
+        parts.push(`<div class="plan-group"><div class="plan-group-hd is-pending">即将执行</div>${waiting.map(renderPlanCard).join("")}</div>`);
+      }
       if (active.length) {
         parts.push(`<div class="plan-group"><div class="plan-group-hd">当前活跃</div>${active.map(renderPlanCard).join("")}</div>`);
       }
@@ -280,14 +310,13 @@
     }
 
     async function loadPlans(force = false) {
-      const pid = state.selectedProjectId || "";
-      if (!force && pState.loadedProject === pid && pState.plans.length && !pState.planSummary) return;
+      if (!force && pState.loadedOnce && pState.plans.length && !pState.planSummary) return;
       const gen = ++pState.loadGen;
-      const res = await dispatch("plans.list", { projectId: pid });
-      if (gen !== pState.loadGen || pid !== (state.selectedProjectId || "")) return;
+      const res = await dispatch("plans.list", { allProjects: true });
+      if (gen !== pState.loadGen) return;
       if (res?.ok && Array.isArray(res.data?.items)) {
         pState.plans = res.data.items;
-        pState.loadedProject = pid;
+        pState.loadedOnce = true;
         renderPlanList();
       }
     }
@@ -308,12 +337,17 @@
     }
 
     function onPlanSummary(summary) {
+      const prevWaitingId = String(pState.planSummary?.waitingPlanId || "");
       pState.planSummary = summary || null;
       if (typeof summary?.planMode === "string") {
         pState.configLoaded = true;
         syncPlanModeUi(summary.planMode);
       }
-      renderPendingStrip();
+      syncPendingBadge();
+      const nextWaitingId = String(summary?.waitingPlanId || "");
+      if (pState.activeTab === "plans" && nextWaitingId !== prevWaitingId) {
+        renderPlanList();
+      }
       const rev = String(summary?.rev || "");
       if (pState.activeTab === "plans" && rev && rev !== pState.lastSummaryRev) {
         pState.lastSummaryRev = rev;
@@ -322,9 +356,7 @@
     }
 
     function onProjectChanged() {
-      if (pState.activeTab === "plans") {
-        loadPlans(true).catch(() => {});
-      }
+      // All projects are displayed together; no project-based filtering needed.
     }
 
     function setOpsMenuOpen(open) {
@@ -382,18 +414,15 @@
     }
 
     function bindEvents() {
+      syncAnimOffAttr();
+      window.addEventListener("storage", (ev) => {
+        if (ev?.key === "gb_plus_anim_prefs") syncAnimOffAttr();
+      });
       bindOpsTabMenu();
       document.querySelectorAll('[data-hud-tab="plans"]').forEach((btn) => {
         btn.addEventListener("click", () => {
           switchTab("plans").catch(() => {});
         });
-      });
-
-      const pendingStrip = document.getElementById("hud-plan-pending-strip");
-      pendingStrip?.addEventListener("click", (e) => {
-        const row = e.target.closest("[data-plan-jump]");
-        if (!row) return;
-        openPlanDetailWindow(row.dataset.planJump).catch(() => {});
       });
 
       const modeSel = document.getElementById("hud-plan-mode-select");
@@ -444,6 +473,28 @@
         if (e.target.closest("[data-plan-toggle-done]")) {
           pState.doneExpanded = !pState.doneExpanded;
           renderPlanList();
+          return;
+        }
+        const stopBtn = e.target.closest("[data-plan-stop-wait]");
+        if (stopBtn) {
+          const planId = String(stopBtn.dataset.planStopWait || "").trim();
+          if (!planId || stopBtn.disabled) return;
+          stopBtn.disabled = true;
+          try {
+            const res = await dispatch("plans.cancel_wait", { id: planId });
+            if (res?.ok) {
+              if (pState.planSummary?.waitingPlanId === planId) {
+                pState.planSummary = { ...pState.planSummary, waitingPlanId: "" };
+                renderPlanList();
+              }
+              toast("已停止等待审批");
+              await afterMutation();
+            } else {
+              toast(res?.error?.message || "停止等待失败", true);
+            }
+          } finally {
+            stopBtn.disabled = false;
+          }
           return;
         }
         const detailBtn = e.target.closest("[data-plan-detail]");

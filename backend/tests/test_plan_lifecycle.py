@@ -7,12 +7,12 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gemini_bridge.control_store import Store, clear_store_cache
 from gemini_bridge.gembridge_ext import hub_native_ops, multi_engine, plan_gate, plan_policy, plan_store
 from gemini_bridge.gembridge_ext.effective_policy import EffectivePolicy
-from gemini_bridge.permission_scope import Scope
+from gemini_bridge.gembridge_ext.multi_engine.job_finalizer import finalize_terminal_job
 
 
 def _make_policy(*, scout: bool = True, gemini: bool = True, copilot: bool = True) -> EffectivePolicy:
@@ -41,10 +41,8 @@ class TestPlanLifecycle(unittest.TestCase):
         self.proj_root = self.root / "repo"
         self.proj_root.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.root / "control.sqlite3", persistent_pool=False)
-        plan_gate._PENDING_REVIEW_JOBS.clear()
 
     def tearDown(self) -> None:
-        plan_gate._PENDING_REVIEW_JOBS.clear()
         clear_store_cache()
         self._tmp.cleanup()
 
@@ -204,42 +202,37 @@ class TestPlanLifecycle(unittest.TestCase):
         )
         a1 = plan_store.activate_plan(self.root, p1["id"])
         plan_store.bump_change_version(self.root, "p1")  # v1
-        scope = Scope("p1", ("read",), [], "verify")
-
-        snap_scout = plan_gate.capture_verification_snapshot(
-            self.root, action="project_scout", args={"mode": "verify"}, scope=scope,
-        )
-        snap_ext = plan_gate.capture_verification_snapshot(
-            self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"}, scope=scope,
-        )
-        self.assertEqual(snap_scout, {"plan_id": a1["id"], "approved_revision": a1["approved_revision"], "change_version": 1})
 
         # Missing snapshot must NEVER stamp current version
-        plan_gate.on_tool_succeeded(
-            self.root, action="project_scout", args={"mode": "verify"}, scope=scope,
-            result={"ok": True, "status": "completed"}, verification_snapshot=None,
-        )
+        plan_store.record_verification(self.root, "p1", "scout_verify")
         self.assertEqual(plan_store.get_plan(self.root, a1["id"])["scout_verified_version"], 0)
 
         # Concurrent write bumps v1 -> v2 while scout & ext review were in flight -> stale snapshots rejected!
         plan_store.bump_change_version(self.root, "p1")  # v2
-        plan_gate.on_tool_succeeded(
-            self.root, action="project_scout", args={"mode": "verify"}, scope=scope,
-            result={"ok": True, "status": "completed"}, verification_snapshot=snap_scout,
+        plan_store.record_verification(
+            self.root, "p1", "scout_verify",
+            expected_plan_id=a1["id"], expected_approved_revision=a1["approved_revision"], expected_change_version=1,
         )
-        plan_gate.on_tool_succeeded(
-            self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"}, scope=scope,
-            result={"ok": True, "status": "completed", "engine": "gemini_web"}, verification_snapshot=snap_ext,
+        finalize_terminal_job(
+            Mock(state=self.root),
+            {
+                "jobId": "j_stale", "badge": "gemini_web", "engine": "gemini_web", "readonly": True,
+                "isReview": True, "projectId": "p1", "changedFiles": [], "notes": [], "error": "",
+                "planSnapshot": {"plan_id": a1["id"], "approved_revision": a1["approved_revision"], "change_version": 1},
+            },
+            final_status="completed", final_digest="ok", assistant_text="", diff_info={}, verify_summary="",
+            active_watchdog=None, engine_invoked=True, save_session_fn=lambda *_a, **_kw: None,
+            now_iso_fn=lambda: "2027-01-01T00:00:00Z", format_efficiency_fn=lambda **_kw: "",
+            get_config_fn=lambda *_a, **_kw: {},
         )
         cur1 = plan_store.get_plan(self.root, a1["id"])
         self.assertEqual(cur1["scout_verified_version"], 0)
         self.assertEqual(cur1["ext_review_stamps"], {})
 
         # Valid snapshot at v2 stamps cleanly, then re-approving a modified definition clears old credentials
-        snap_v2 = plan_gate.capture_verification_snapshot(self.root, action="project_scout", args={"mode": "verify"}, scope=scope)
-        plan_gate.on_tool_succeeded(
-            self.root, action="project_scout", args={"mode": "verify"}, scope=scope,
-            result={"ok": True, "status": "completed"}, verification_snapshot=snap_v2,
+        plan_store.record_verification(
+            self.root, "p1", "scout_verify",
+            expected_plan_id=a1["id"], expected_approved_revision=a1["approved_revision"], expected_change_version=2,
         )
         self.assertEqual(plan_store.get_plan(self.root, a1["id"])["scout_verified_version"], 2)
 
@@ -323,13 +316,18 @@ class TestPlanLifecycle(unittest.TestCase):
             p_s2 = plan_store.update_step(self.root, act["id"], "s2", "done")
             self.assertEqual(p_s2["steps"][1]["status"], "done")
 
-            # Stamp gemini at v1 -> s1 can now be marked done
-            snap = {"plan_id": act["id"], "approved_revision": act["approved_revision"], "change_version": 1}
-            plan_gate.on_tool_succeeded(
-                self.root, action="agent_consult", args={"review": True, "engine": "gemini_web"},
-                scope=Scope("p1", ("read",), [], "review"),
-                result={"ok": True, "status": "completed", "engine": "gemini_web"},
-                verification_snapshot=snap,
+            # Stamp gemini at v1 via finalizer -> s1 can now be marked done
+            finalize_terminal_job(
+                Mock(state=self.root),
+                {
+                    "jobId": "j_g1", "badge": "gemini_web", "engine": "gemini_web", "readonly": True,
+                    "isReview": True, "projectId": "p1", "changedFiles": [], "notes": [], "error": "",
+                    "planSnapshot": {"plan_id": act["id"], "approved_revision": act["approved_revision"], "change_version": 1},
+                },
+                final_status="completed", final_digest="ok", assistant_text="", diff_info={}, verify_summary="",
+                active_watchdog=None, engine_invoked=True, save_session_fn=lambda *_a, **_kw: None,
+                now_iso_fn=lambda: "2027-01-01T00:00:00Z", format_efficiency_fn=lambda **_kw: "",
+                get_config_fn=lambda *_a, **_kw: {},
             )
             p_s1 = plan_store.update_step(self.root, act["id"], "s1", "done")
             self.assertEqual(p_s1["steps"][0]["status"], "done")

@@ -66,7 +66,7 @@ window.GeminiBridgeHud.createCardMarks = function createCardMarks({
 
   function canonicalCardKey(card) {
     if (!card || typeof card !== "object") return "";
-    return String(card.orgKey || card.turnId || card.id || "").trim();
+    return String(card.orgKey || card.cardId || card.id || "").trim();
   }
 
   function cardMatchesKey(card, key) {

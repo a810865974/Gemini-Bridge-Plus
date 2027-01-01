@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, plan_store, project_memory_distiller, task_progress
+from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, plan_gate, plan_store, project_memory_distiller, task_progress
 from .chat_sync_scheduler import resume_pending
 from .chat_transcripts import get_chat_revision
 from .hub_chat_ops import _annotate_chat_catch_up, _detail_chat_payload, _handle_detail_chat_action
@@ -233,6 +233,7 @@ def _hud_state_version(
     file_sigs = [
         ("chat_revision", chat_rev_sig),
         ("live_files_rev", _hud_read(live_file_index.files_rev) or 0),
+        ("waiting_plan_id", _hud_read(plan_gate.get_waiting_plan_id) or ""),
         ("plan_project", str(request.get("projectId") or "").strip()),
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
@@ -428,16 +429,17 @@ def _ops_activity_for_detail(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     in_active = bool(detail_query.get("inActiveCalls"))
     has_anchor = detail_query.get("seq") is not None or any(
-        detail_query.get(key) for key in ("turnId", "callId", "jobId")
+        detail_query.get(key) for key in ("cardId", "turnId", "callId", "jobId")
     )
-    if in_active and detail_query.get("seq") is None and not detail_query.get("turnId"):
+    if in_active and detail_query.get("seq") is None and not detail_query.get("turnId") and not detail_query.get("cardId"):
         detail_activity, ts_window = [], None
     elif has_anchor:
         detail_res = _hud_read(
             lambda: store.activity_for_detail(
-                seq=detail_query.get("seq"), turn_id=detail_query.get("turnId"),
-                chat_id=detail_query.get("chatId"), call_id=detail_query.get("callId"),
-                job_id=detail_query.get("jobId"), include_log=include_heavy, snapshot=snapshot,
+                card_id=detail_query.get("cardId"), seq=detail_query.get("seq"),
+                turn_id=detail_query.get("turnId"), chat_id=detail_query.get("chatId"),
+                call_id=detail_query.get("callId"), job_id=detail_query.get("jobId"),
+                include_log=include_heavy, snapshot=snapshot,
             )
         )
         if not (isinstance(detail_res, tuple) and len(detail_res) == 2):
@@ -446,9 +448,7 @@ def _ops_activity_for_detail(
     else:
         return None
     if not detail_activity and not in_active:
-        if detail_query.get("jobId"):
-            return [], []
-        return None
+        return [], []
     job_ids: set[str] = set(_split_job_ids(detail_query.get("jobIds")))
     for row in detail_activity:
         job_ids.update(_split_job_ids(row.get("jobId")))
@@ -560,13 +560,13 @@ def _ops_activity(
                             if str(it.get("action") or "") in HIDDEN_OPS_ACTIONS:
                                 continue
                             chat_id = str(it.get("chatId") or "")
-                            turn_id = str(it.get("turnId") or "")
+                            card_id = str(it.get("cardId") or "").strip()
                             if chat_id and chat_id in archived_chats:
                                 continue
-                            if turn_id and turn_id in archived_cards:
+                            if card_id and card_id in archived_cards:
                                 continue
-                            if turn_id:
-                                seen_turns.add((chat_id, turn_id))
+                            if card_id:
+                                seen_turns.add((chat_id, card_id))
                             else:
                                 seen_turns.add((chat_id, f"unassigned:{it.get('id') or it.get('seq') or len(seen_turns)}"))
                         if len(seen_turns) >= turn_target:
@@ -930,8 +930,10 @@ def _find_ops_detail_card(
                 jid in _split_job_ids([step.get("jobId"), (step.get("jobRef") or {}).get("jobId")])
                 for step in item["steps"]
             )), None)
-        target_turn = group_id.removeprefix("ops_turn:").strip()
-        return next((item for item in matches if target_turn and item.get("turnId") == target_turn), None)
+        if group_id.startswith("ops_turn:"):
+            target_turn = group_id.removeprefix("ops_turn:").strip()
+            return next((item for item in matches if target_turn and item.get("turnId") == target_turn), None)
+        return None
     if found is None and group_id.startswith("ops_") and group_id != "ops_":
         step_id = group_id.removeprefix("ops_")
         call_id = step_id.removeprefix("live_")
@@ -995,6 +997,7 @@ def _build_ops_detail_query(
             "inActiveCalls": in_active,
             "jobIds": q_jobs,
         }
+    q_card = ""
     q_job = ""
     if group_id.startswith("ops_turn:"):
         q_turn = q_turn or group_id.removeprefix("ops_turn:").strip()
@@ -1004,12 +1007,118 @@ def _build_ops_detail_query(
         q_job = group_id[4:].strip()
         if q_job and q_job not in q_jobs:
             q_jobs.append(q_job)
-    elif not q_turn and not group_id.startswith(("ops_", "chat_turn:", "activity:")):
-        q_turn = group_id
-    if seq_val is not None or q_turn or q_job:
-        return {"seq": seq_val, "turnId": q_turn or None, "chatId": q_chat or None,
-                "jobId": q_job or None, "jobIds": q_jobs}
+    elif group_id and not group_id.startswith("chat_turn:"):
+        q_card = group_id
+    if q_card or seq_val is not None or q_turn or q_job:
+        return {"cardId": q_card or None, "seq": seq_val, "turnId": q_turn or None,
+                "chatId": q_chat or None, "jobId": q_job or None, "jobIds": q_jobs}
     return None
+
+
+_DETAIL_WRITE_ACTIONS = frozenset({
+    "apply_patch", "patch_project_files", "write_file", "write_project_files",
+    "delete_file", "move_file", "create_directory", "agent_delegate", "checkpoints_restore",
+})
+
+
+def _read_local_instance_id(directory: Path) -> str | None:
+    try:
+        raw = json.loads((directory / "runtime.json").read_text(encoding="utf-8"))
+        return str(raw.get("origin") or "").strip() or None if isinstance(raw, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _load_detail_checkpoints(
+    cp_store: CheckpointStore, activity: list[dict[str, Any]], usage: list[dict[str, Any]],
+    active_calls: list[dict[str, Any]], request: dict[str, Any],
+) -> list[dict[str, Any]]:
+    explicit_ids = list(dict.fromkeys(
+        cid for raw in (*(request.get("checkpointIds") or ()), *(u.get("checkpointId") for u in usage if isinstance(u, dict)))
+        if (cid := str(raw or "").strip()) and "/" not in cid and "\\" not in cid and ".." not in cid
+    ))
+    has_write = any(str(r.get("action") or "") in _DETAIL_WRITE_ACTIONS for r in (*activity, *active_calls) if isinstance(r, dict))
+    if not explicit_ids and not has_write:
+        return []
+    if explicit_ids and not has_write:
+        out: list[dict[str, Any]] = []
+        for cid in explicit_ids:
+            if (path := cp_store.root / f"{cid}.json").is_file():
+                if (summary := _hud_read(cp_store._checkpoint_summary, path)) is not None:
+                    out.append(summary)
+        return out
+    projects = {p for r in (*activity, *active_calls) if isinstance(r, dict) and (p := str(r.get("project") or "").strip())}
+    return cp_store.list_checkpoints(limit=30, project=(next(iter(projects)) if len(projects) == 1 else None), copy=False)
+
+
+def _read_ops_detail(
+    request: dict[str, Any], directory: Path, *,
+    ops_activity_fn=None, load_hud_org_fn=None, build_ops_groups_fn=None, apply_hud_org_fn=None,
+) -> dict[str, Any]:
+    from contextlib import nullcontext
+    from ..control_store import get_store
+
+    group_id = str(request.get("groupId") or "").strip()
+    if request.get("chatOnly") is True:
+        card = {"id": group_id, "chatId": str(request.get("chatId") or "").strip()}
+        if not card["id"] or not card["chatId"]:
+            raise ValueError("missing chat scope")
+        _handle_detail_chat_action(directory, card, request)
+        return _detail_chat_payload(directory, card)
+
+    org_loader = load_hud_org_fn or hud_org.load_hud_org
+    groups_fn = build_ops_groups_fn or ops_groups.build_ops_groups
+    apply_org = apply_hud_org_fn or hud_org.apply_hud_org
+    lang = str(request.get("lang") or "zh-CN")
+    instance = _read_local_instance_id(directory)
+    ctrl_path = directory / "control.sqlite3"
+    store = get_store(ctrl_path, note_instance=instance or "") if ctrl_path.is_file() else None
+
+    active_calls: list[dict[str, Any]] = []
+    activity: list[dict[str, Any]] = []
+    usage: list[dict[str, Any]] = []
+    snap_ctx = store.read_snapshot() if (store is not None and hasattr(store, "read_snapshot")) else nullcontext(None)
+    with snap_ctx as detail_snap:
+        if instance and store is not None:
+            active_calls = _hud_read(
+                lambda: store.active_calls(instance, snapshot=detail_snap) if detail_snap is not None else store.active_calls(instance)
+            ) or []
+        detail_query = _build_ops_detail_query(group_id, request, active_calls)
+        if ops_activity_fn is not None:
+            activity, usage = ops_activity_fn(directory, store, include_heavy=True, card_limit=0, detail_query=detail_query)
+        elif detail_query is not None and store is not None and hasattr(store, "activity_for_detail"):
+            fast = _ops_activity_for_detail(
+                directory, store, detail_query, mgr_fn=multi_engine.get_multi_engine_manager,
+                include_heavy=True, meta=None, snapshot=detail_snap,
+            )
+            if fast is not None:
+                activity, usage = fast
+
+    cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
+    card: dict[str, Any] | None = None
+    if activity or active_calls:
+        cps = _load_detail_checkpoints(cp_store, activity, usage, active_calls, request)
+        grouped = groups_fn(
+            active_calls, activity, checkpoints=cps, engine_usage=usage,
+            limit=0, lang=lang, active_chat=_active_chat_for_hud(probe=False), control_db=ctrl_path,
+        )
+        items = grouped.get("items") or []
+        org = org_loader(directory)
+        active, _ = apply_org(items, org, archived_only=False)
+        archived, _ = apply_org(items, org, archived_only=True)
+        card = _find_ops_detail_card([*active, *archived], group_id, request)
+
+    if card and card.get("id"):
+        live_file_index.register_group(cp_store, card)
+    diffs: list[dict[str, Any]] = []
+    extra: dict[str, Any] = {}
+    if request.get("includeDiffs") is not False and card and card.get("checkpointIds"):
+        diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
+        if isinstance(diff_res, dict):
+            diffs = diff_res.get("diffs") or []
+            if isinstance(diff_res.get("checkpointIds"), list):
+                extra["checkpointIds"] = diff_res["checkpointIds"]
+    return {"card": card, "diffs": diffs, **extra, **_detail_chat_payload(directory, card)}
 
 
 def read_ops(
@@ -1024,15 +1133,17 @@ def read_ops(
     build_unified_timeline_fn=None,
     apply_hud_org_fn=None,
 ) -> dict[str, Any]:
+    if op == "ops.detail":
+        return _read_ops_detail(
+            request, directory,
+            ops_activity_fn=ops_activity_fn,
+            load_hud_org_fn=load_hud_org_fn,
+            build_ops_groups_fn=build_ops_groups_fn,
+            apply_hud_org_fn=apply_hud_org_fn,
+        )
+
     from ..control_store import get_store
     from ..native_host import health
-
-    if op == "ops.detail" and request.get("chatOnly") is True:
-        card = {"id": str(request.get("groupId") or "").strip(), "chatId": str(request.get("chatId") or "").strip()}
-        if not card["id"] or not card["chatId"]:
-            raise ValueError("missing chat scope")
-        _handle_detail_chat_action(directory, card, request)
-        return _detail_chat_payload(directory, card)
 
     ops_act = ops_activity_fn or _ops_activity
     cards_fn = hud_cards_fn or _hud_cards
@@ -1048,7 +1159,7 @@ def read_ops(
     if ctrl_path.is_file():
         instance, _service = health(directory)
         store = get_store(ctrl_path, note_instance=instance or "")
-        if instance and op != "ops.detail":
+        if instance:
             try:
                 active_calls = store.active_calls(instance)
             except Exception:
@@ -1094,47 +1205,4 @@ def read_ops(
             "archivedChats": org.get("archivedChats") or [],
             "archivedCards": org.get("archivedCards") or [],
         }
-
-    group_id = str(request.get("groupId") or "").strip()
-    active_chat_cached = _active_chat_for_hud(probe=False)
-    from contextlib import nullcontext
-    snap_ctx = store.read_snapshot() if (store is not None and hasattr(store, "read_snapshot")) else nullcontext(None)
-    with snap_ctx as detail_snap:
-        if instance and store is not None:
-            try:
-                active_calls = store.active_calls(instance, snapshot=detail_snap) if detail_snap is not None else store.active_calls(instance)
-            except Exception:
-                active_calls = []
-        detail_query = _build_ops_detail_query(group_id, request, active_calls)
-
-        def _load_detail_card(query, meta=None, *, fallback_limit: int = 0):
-            extra_kw = {"snapshot": detail_snap} if (ops_activity_fn is None and detail_snap is not None) else {}
-            activity, usage = ops_act(
-                directory, store, include_heavy=True, max_items=max_items,
-                card_limit=fallback_limit, meta=meta, detail_query=query, **extra_kw,
-            )
-            grouped = groups_fn(
-                active_calls, activity, checkpoints=cps, engine_usage=usage,
-                limit=0, lang=lang, active_chat=active_chat_cached, control_db=directory / "control.sqlite3",
-            )
-            items = grouped.get("items") or []
-            active, _ = apply_org(items, org, archived_only=False)
-            archived, _ = apply_org(items, org, archived_only=True)
-            return _find_ops_detail_card([*active, *archived], group_id, request)
-
-        detail_meta: dict[str, Any] = {}
-        card = _load_detail_card(detail_query, detail_meta)
-        if card is None and detail_meta.get("detailFastPath"):
-            card = _load_detail_card(None, fallback_limit=80)
-    if card and card.get("id"):
-        live_file_index.register_group(cp_store, card)
-    diffs: list[dict[str, Any]] = []
-    extra: dict[str, Any] = {}
-    include_diffs = request.get("includeDiffs") is not False
-    if include_diffs and card and card.get("checkpointIds"):
-        diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
-        if isinstance(diff_res, dict):
-            diffs = diff_res.get("diffs") or []
-            if isinstance(diff_res.get("checkpointIds"), list):
-                extra["checkpointIds"] = diff_res["checkpointIds"]
-    return {"card": card, "diffs": diffs, **extra, **_detail_chat_payload(directory, card)}
+    return {"card": None, "diffs": []}

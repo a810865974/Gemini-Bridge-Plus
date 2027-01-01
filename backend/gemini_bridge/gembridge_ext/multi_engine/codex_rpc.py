@@ -1,8 +1,28 @@
 from __future__ import annotations
+import os
 from .common import *  # noqa
 from .common import (_CODEX_DISABLE_NON_CODE_PLUGINS,_facade_attr)
 from .prompt_hygiene import _resolve_cli_binary
 from .runtime import StderrTail, TurnRuntime, _terminate_subprocess_tree, cancel_tasks, drain_stderr, kill_tree, spawn_cli
+
+
+def _build_codex_spawn_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess env for Codex CLI with idempotent git safe.directory=*."""
+    env = dict(os.environ if base_env is None else base_env)
+    raw_count = str(env.get("GIT_CONFIG_COUNT") or "").strip()
+    try:
+        count = max(0, int(raw_count)) if raw_count else 0
+    except ValueError:
+        count = 0
+    for idx in range(count):
+        key = str(env.get(f"GIT_CONFIG_KEY_{idx}") or "").strip().lower()
+        val = str(env.get(f"GIT_CONFIG_VALUE_{idx}") or "").strip()
+        if key == "safe.directory" and val == "*":
+            return env
+    env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+    env[f"GIT_CONFIG_VALUE_{count}"] = "*"
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
+    return env
 # ---------------------------------------------------------------------------
 # Official Codex JSON-RPC 2.0 Client (`codex app-server --stdio`)
 # ---------------------------------------------------------------------------
@@ -139,7 +159,7 @@ class CodexRpcClient:
             for ov in _CODEX_DISABLE_NON_CODE_PLUGINS:
                 codex_args.extend(["-c", ov])
             codex_args.extend(["app-server", "--stdio"])
-            self._proc = await spawn_cli(codex_bin, codex_args, interactive=True)
+            self._proc = await spawn_cli(codex_bin, codex_args, interactive=True, env=_build_codex_spawn_env())
             self._stderr_tail = []
             self._reader_task = asyncio.create_task(self._read_loop(self._proc))
             self._stderr_task = asyncio.create_task(self._stderr_drain_loop(self._proc))

@@ -476,7 +476,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const missing = chatNeedsCatchUp ? esc(t("hud.chatMissingBadge")) : "";
       const chatPill = missing ? `<span class="pill warn hud-chat-missing-pill" title="${missing}">${missing}</span>` : "";
 
-      const cardStepKey = g.id || g.turnId || g.orgKey || "";
+      const cardStepKey = g.id || g.orgKey || "";
       const hadSeenCard = Boolean(expanded && cardStepKey && seenOpsStepsByCard.has(cardStepKey));
       let seenStepSet = (expanded && cardStepKey) ? seenOpsStepsByCard.get(cardStepKey) : null;
       if (expanded && cardStepKey && !seenStepSet) {
@@ -582,7 +582,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         : "";
 
       const titleTooltip = titleParts(g).filter(Boolean).join("\n");
-      const orgKey = g.orgKey || g.turnId || g.id || "";
+      const orgKey = g.orgKey || g.id || "";
       const starred = Boolean(g.starred);
       const note = String(g.note || "").trim();
       const starTitle = state.lang === "en"

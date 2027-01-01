@@ -148,14 +148,13 @@ def _op_hud_org_delete(request: dict[str, Any], directory: Path) -> dict[str, An
     scope = str(request.get("scope") or "").strip().lower()
     key = str(request.get("key") or "").strip()
     chat_id = str(request.get("chatId") or "").strip() or None
-    turn_id = str(request.get("turnId") or "").strip() or None
+    card_id = str(request.get("cardId") or (key if scope == "card" else "")).strip() or None
     act_ids = [str(x) for x in (request.get("activityIds") or []) if str(x).strip()]
     cp_ids = [str(x) for x in (request.get("checkpointIds") or []) if str(x).strip()]
-    extra_keys = [str(x) for x in (request.get("extraCardKeys") or []) if str(x).strip()]
 
     deleted_acts = 0
     ctrl_path = directory / "control.sqlite3"
-    if ctrl_path.is_file() and (act_ids or chat_id or turn_id):
+    if ctrl_path.is_file() and (act_ids or (scope == "chat" and chat_id) or (scope == "card" and card_id)):
         try:
             from ..control_store import get_store
 
@@ -163,7 +162,7 @@ def _op_hud_org_delete(request: dict[str, Any], directory: Path) -> dict[str, An
             deleted_acts = store.delete_activity(
                 ids=act_ids or None,
                 chat_id=chat_id if scope == "chat" else None,
-                turn_id=turn_id if scope == "card" else None,
+                card_id=card_id if scope == "card" else None,
             )
         except Exception:
             deleted_acts = 0
@@ -173,13 +172,10 @@ def _op_hud_org_delete(request: dict[str, Any], directory: Path) -> dict[str, An
         for cp in cp_store.list_checkpoints(limit=100):
             if str(cp.get("chatId") or "") == chat_id and cp.get("id") not in cp_ids:
                 cp_ids.append(str(cp["id"]))
-    elif scope == "card" and turn_id:
-        for cp in cp_store.list_checkpoints(limit=100):
-            if str(cp.get("turnId") or "") == turn_id and cp.get("id") not in cp_ids:
-                cp_ids.append(str(cp["id"]))
     deleted_cps = cp_store.delete_checkpoints(cp_ids) if cp_ids else 0
 
-    res = mark_hud_deleted(directory, scope=scope, key=key, extra_card_keys=extra_keys)
+    target_key = card_id if scope == "card" and card_id else key
+    res = mark_hud_deleted(directory, scope=scope, key=target_key)
     res["deletedActivity"] = deleted_acts
     res["deletedCheckpoints"] = deleted_cps
     return res

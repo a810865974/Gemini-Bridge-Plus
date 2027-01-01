@@ -96,7 +96,7 @@ class Stage5Tests(unittest.TestCase):
         with patch.object(hub_hud_ops.multi_engine, "get_multi_engine_manager") as manager, \
                 patch.object(hub_hud_ops, "_detail_chat_payload", return_value={}):
             manager.return_value.list_jobs.return_value = []
-            for key in ("ops_42", "ops_turn:abc@1", "abc@1", "activity:42", "job:me_1"):
+            for key in ("ops_42", "ops_turn:abc@1", "activity:42", "job:me_1"):
                 with self.subTest(key=key):
                     card = hub_hud_ops.read_ops("ops.detail", {"groupId": key}, self.state)["card"]
                     self.assertIsNotNone(card)

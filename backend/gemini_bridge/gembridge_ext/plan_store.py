@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS plans(
     revision INTEGER NOT NULL DEFAULT 1, approved_revision INTEGER NOT NULL DEFAULT 0,
     change_version INTEGER NOT NULL DEFAULT 0, scout_verified_version INTEGER NOT NULL DEFAULT 0,
     ext_reviewed_version INTEGER NOT NULL DEFAULT 0, ext_review_stamps_json TEXT NOT NULL DEFAULT '{}',
+    defaults_json TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL, updated_at REAL NOT NULL,
     activated_at REAL, completed_at REAL, archived_at REAL
 );
@@ -50,6 +51,8 @@ def ensure_tables(db: Any) -> None:
         db.execute("ALTER TABLE plans ADD COLUMN review_timing TEXT NOT NULL DEFAULT 'end'")
     if "ext_review_stamps_json" not in cols:
         db.execute("ALTER TABLE plans ADD COLUMN ext_review_stamps_json TEXT NOT NULL DEFAULT '{}'")
+    if "defaults_json" not in cols:
+        db.execute("ALTER TABLE plans ADD COLUMN defaults_json TEXT NOT NULL DEFAULT '{}'")
 
 
 def _get_store(state_dir: Path | str):
@@ -80,11 +83,50 @@ def _parse_stamps(raw: Any) -> dict[str, int]:
     return {str(k): int(v) for k, v in parsed.items() if str(k) in EXT_ENGINES and isinstance(v, (int, float))}
 
 
+def _parse_defaults(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _build_defaults_snapshot(plan: dict[str, Any]) -> dict[str, Any]:
+    steps_map = {
+        str(s["id"]): {
+            "author_engine": str(s.get("author_engine") or ""),
+            "reviewer_engines": None if s.get("reviewer_engines") is None else list(s.get("reviewer_engines")),
+        }
+        for s in (plan.get("steps") or []) if isinstance(s, dict) and s.get("id")
+    }
+    return {
+        "author_engine": str(plan.get("author_engine") or ""),
+        "reviewer_engines": list(plan.get("reviewer_engines") or []),
+        "commit_mode": str(plan.get("commit_mode") or "manual"),
+        "review_timing": str(plan.get("review_timing") or "end"),
+        "steps": steps_map,
+    }
+
+
+def _load_project_roots(state_dir: Path | str) -> dict[str, str]:
+    cfg = read_json(Path(state_dir) / "projects.json", {})
+    raw = cfg.get("projects") if isinstance(cfg, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): str(v.get("root") or v.get("path") or "").strip()
+        for k, v in raw.items() if isinstance(v, dict)
+    }
+
+
 def _row_to_dict(row: Any) -> dict[str, Any]:
     rev_list = norm_reviewer_engines(row["reviewer_engine"])
     keys = row.keys() if hasattr(row, "keys") else ()
     rt_raw = row["review_timing"] if "review_timing" in keys else "end"
     stamps_raw = row["ext_review_stamps_json"] if "ext_review_stamps_json" in keys else "{}"
+    defaults_raw = row["defaults_json"] if "defaults_json" in keys else "{}"
     return {
         "id": str(row["id"]), "project_id": str(row["project_id"]), "worktree": str(row["worktree"] or ""),
         "title": str(row["title"] or ""), "goal": str(row["goal"] or ""), "status": str(row["status"] or "draft"),
@@ -99,6 +141,7 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
         "scout_verified_version": int(row["scout_verified_version"] or 0),
         "ext_reviewed_version": int(row["ext_reviewed_version"] or 0),
         "ext_review_stamps": _parse_stamps(stamps_raw),
+        "defaults": _parse_defaults(defaults_raw),
         "created_at": float(row["created_at"] or 0.0), "updated_at": float(row["updated_at"] or 0.0),
         "activated_at": float(row["activated_at"]) if row["activated_at"] is not None else None,
         "completed_at": float(row["completed_at"]) if row["completed_at"] is not None else None,
@@ -125,30 +168,20 @@ def aggregate_external_reviews(plan: dict[str, Any]) -> dict[str, list[dict[str,
     return resolve_effective_reviews(plan)["external_by_engine"]
 
 
-def _enabled_ext_engines(state_dir: Path | str) -> set[str] | None:
+def _verification_availability(state_dir: Path | str) -> tuple[bool, set[str] | None]:
     try:
         from .effective_policy import resolve_effective_policy
 
         pol = resolve_effective_policy(Path(state_dir))
-        return {
+        enabled_ext = {
             e for e, ok in (
-                ("gemini", pol.gemini_web_enabled and pol.review_mode != "off"),
-                ("copilot", pol.copilot_web_enabled and pol.cw_review_mode != "off"),
+                ("gemini", pol.gemini_web_enabled),
+                ("copilot", pol.copilot_web_enabled),
             ) if ok
         }
+        return bool(pol.scout_available), enabled_ext
     except Exception:
-        return None
-
-
-def _verification_availability(state_dir: Path | str) -> tuple[bool, set[str] | None]:
-    scout_ok = True
-    try:
-        from .effective_policy import resolve_effective_policy
-
-        scout_ok = bool(resolve_effective_policy(Path(state_dir)).scout_available)
-    except Exception:
-        scout_ok = True
-    return scout_ok, _enabled_ext_engines(state_dir)
+        return True, None
 
 
 def _insert_new_plan(db: Any, pid: str, patch: dict[str, Any], *, submit: bool, now: float) -> dict[str, Any]:
@@ -166,20 +199,21 @@ def _insert_new_plan(db: Any, pid: str, patch: dict[str, Any], *, submit: bool, 
         if not merged["reuse_checked"] and not merged["reuse_note"]:
             raise ValueError("提审前必须确认已查证记忆/现有框架（reuse_checked=true）或在 reuse_note 中填写说明。")
         next_status = "pending_approval"
+    defaults_json = json.dumps(_build_defaults_snapshot(merged), ensure_ascii=False)
     db.execute(
         """INSERT INTO plans(
             id, project_id, worktree, title, goal, status, difficulty,
             reuse_checked, reuse_note, author_engine, reviewer_engine, commit_mode, review_timing,
             target_files_json, steps_json, summary, revision, approved_revision,
             change_version, scout_verified_version, ext_reviewed_version, ext_review_stamps_json,
-            created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,0,0,0,'{}',?,?)""",
+            defaults_json, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,0,0,0,'{}',?,?,?)""",
         (
             merged["id"], pid, merged["worktree"], merged["title"], merged["goal"], next_status,
             merged["difficulty"], int(merged["reuse_checked"]), merged["reuse_note"],
             merged["author_engine"], merged["reviewer_engine"], merged["commit_mode"],
             merged["review_timing"], json.dumps(merged["target_files"], ensure_ascii=False),
-            json.dumps(merged["steps"], ensure_ascii=False), merged["summary"], now, now,
+            json.dumps(merged["steps"], ensure_ascii=False), merged["summary"], defaults_json, now, now,
         ),
     )
     return _row_to_dict(db.execute("SELECT * FROM plans WHERE id=?", (merged["id"],)).fetchone())
@@ -245,17 +279,22 @@ def upsert_plan(
             next_status = "pending_approval"
 
         next_rev = int(cur["revision"]) + (1 if spec_changed else 0)
+        defaults_json = (
+            json.dumps(_build_defaults_snapshot(merged), ensure_ascii=False)
+            if not from_user
+            else json.dumps(cur.get("defaults") or {}, ensure_ascii=False)
+        )
         db.execute(
             """UPDATE plans SET worktree=?, title=?, goal=?, status=?, difficulty=?,
                reuse_checked=?, reuse_note=?, author_engine=?, reviewer_engine=?, commit_mode=?,
-               review_timing=?, target_files_json=?, steps_json=?, summary=?, revision=?, updated_at=?
+               review_timing=?, target_files_json=?, steps_json=?, summary=?, defaults_json=?, revision=?, updated_at=?
                WHERE id=?""",
             (
                 merged["worktree"], merged["title"], merged["goal"], next_status, merged["difficulty"],
                 int(merged["reuse_checked"]), merged["reuse_note"], merged["author_engine"],
                 merged["reviewer_engine"], merged["commit_mode"], merged["review_timing"],
                 json.dumps(merged["target_files"], ensure_ascii=False),
-                json.dumps(merged["steps"], ensure_ascii=False), merged["summary"], next_rev, now, cur["id"],
+                json.dumps(merged["steps"], ensure_ascii=False), merged["summary"], defaults_json, next_rev, now, cur["id"],
             ),
         )
         return _row_to_dict(db.execute("SELECT * FROM plans WHERE id=?", (cur["id"],)).fetchone())
@@ -413,7 +452,7 @@ def update_step(
             stamps = plan.get("ext_review_stamps") or {}
             missing_engs = [e for e in req_ext if int(stamps.get(e) or 0) != cv]
             if missing_engs:
-                enabled_ext = _enabled_ext_engines(state_dir)
+                _, enabled_ext = _verification_availability(state_dir)
                 hints = [f"{e}(未启用)" if (enabled_ext is not None and e not in enabled_ext) else e for e in missing_engs]
                 raise PermissionError(f"逐段审核（per_step）门禁拦截：阶段 {sid} 标记 done 前须完成外部审查（当前变更版本 v{cv}，缺少：{', '.join(hints)}）。")
 
@@ -586,15 +625,21 @@ def list_plans(state_dir: Path | str, project_id: str = "", *, include_archived:
         "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'pending_approval' THEN 1 "
         "WHEN 'draft' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, updated_at DESC"
     )
+    roots = _load_project_roots(state_dir)
     with _get_store(state_dir).read_snapshot() as db:
-        return [_row_to_dict(r) for r in db.execute(sql, params).fetchall()]
+        items = [_row_to_dict(r) for r in db.execute(sql, params).fetchall()]
+    for item in items:
+        item["projectRoot"] = roots.get(item["project_id"], "")
+    return items
 
 
 def get_plan_summary(state_dir: Path | str, project_id: str = "") -> dict[str, Any]:
-    """Return a compact (<300B typical) summary for hud.batch badges and pending projections."""
-    plans = list_plans(state_dir, project_id=project_id, include_archived=False)
+    """Return a compact summary for hud.batch badges and cross-project pending projections."""
+    pid = str(project_id or "").strip()
+    all_plans = list_plans(state_dir, project_id="", include_archived=False)
+    plans = [p for p in all_plans if p["project_id"] == pid] if pid else all_plans
+    all_pending = [p for p in all_plans if p["status"] == "pending_approval"]
     counts = {"active": 0, "pending": 0, "draft": 0, "paused": 0, "done": 0}
-    pending_plans: list[dict[str, Any]] = []
     active_brief: dict[str, Any] | None = None
     has_interrupted = False
     rev_acc = updated_acc = step_sig = 0
@@ -610,7 +655,6 @@ def get_plan_summary(state_dir: Path | str, project_id: str = "") -> dict[str, A
                 step_sig += (10 if s.get("job_id") else 0) + (100 if s.get("note") else 0)
         if st == "pending_approval":
             counts["pending"] += 1
-            pending_plans.append({"id": p["id"], "projectId": p["project_id"], "title": p["title"][:60], "difficulty": p["difficulty"]})
         elif st in counts:
             counts[st] += 1
         if st == "active" and active_brief is None:
@@ -623,13 +667,28 @@ def get_plan_summary(state_dir: Path | str, project_id: str = "") -> dict[str, A
                 "stepTotal": len(steps), "inProgressStepId": str(in_prog.get("id") or "") if in_prog else "",
                 "hasInterrupted": has_interrupted,
             }
-    from .plan_gate import get_plan_mode
+    pending_plans = [
+        {
+            "id": p["id"], "projectId": p["project_id"], "projectRoot": p.get("projectRoot", ""),
+            "title": p["title"][:60], "difficulty": p["difficulty"],
+            "revision": p["revision"], "updatedAt": p["updated_at"],
+        }
+        for p in all_pending
+    ]
+    from .plan_gate import get_plan_mode, get_waiting_plan_id
 
+    waiting_id = get_waiting_plan_id()
     c_sig = f"{counts['active']},{counts['pending']},{counts['draft']},{counts['paused']},{counts['done']}"
+    p_sig = (
+        f"{len(all_pending)}:{sum(int(p['revision'] or 0) for p in all_pending)}:"
+        f"{sum(int(float(p['updated_at'] or 0.0) * 1000) for p in all_pending)}:"
+        f"{','.join(p['id'] for p in all_pending[:8])}"
+    )
     return {
-        "activePlan": active_brief, "pendingPlans": pending_plans[:8], "counts": counts,
+        "activePlan": active_brief, "pendingPlans": pending_plans[:8], "pendingCount": len(all_pending),
+        "waitingPlanId": waiting_id, "counts": counts,
         "hasInterrupted": has_interrupted, "planMode": get_plan_mode(state_dir),
-        "rev": f"{len(plans)}:{rev_acc}:{c_sig}:{step_sig}:{updated_acc}",
+        "rev": f"{len(plans)}:{rev_acc}:{c_sig}:{step_sig}:{updated_acc}:{p_sig}:{waiting_id}",
     }
 
 
@@ -652,10 +711,7 @@ def _list_running_jobs(state_dir: Path | str, pid: str) -> list[str]:
 def check_workspace_dirty(state_dir: Path | str, project_id: str) -> dict[str, Any]:
     """Check git dirty state (1.5s timeout) and running delegate jobs before switching active plans."""
     pid, dirty, dirty_files, git_error = str(project_id or "").strip(), False, [], ""
-    cfg = read_json(Path(state_dir) / "projects.json", {})
-    raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
-    spec = raw_projs.get(pid) if isinstance(raw_projs, dict) else None
-    root_str = str((spec or {}).get("root") or (spec or {}).get("path") or "").strip() if isinstance(spec, dict) else ""
+    root_str = _load_project_roots(state_dir).get(pid, "")
     if root_str and Path(root_str).is_dir():
         try:
             proc = subprocess.run(  # noqa: S603,S607
@@ -683,8 +739,14 @@ def _native_plans_upsert(req: dict[str, Any], directory: Path) -> dict[str, Any]
     return {"ok": True, "plan": plan}
 
 
+def _native_plans_cancel_wait(req: dict[str, Any], _directory: Path) -> dict[str, Any]:
+    from .plan_gate import cancel_plan_wait
+
+    return cancel_plan_wait(str(req.get("id") or req.get("planId") or ""))
+
+
 PLAN_OP_HANDLERS: dict[str, Any] = {
-    "plans.list": lambda req, d: {"ok": True, "items": list_plans(d, str(req.get("projectId") or ""), include_archived=bool(req.get("includeArchived")))},
+    "plans.list": lambda req, d: {"ok": True, "items": list_plans(d, "" if req.get("allProjects") else str(req.get("projectId") or ""), include_archived=bool(req.get("includeArchived")))},
     "plans.get": lambda req, d: {"ok": True, "plan": get_plan(d, str(req.get("id") or req.get("planId") or ""))},
     "plans.upsert": _native_plans_upsert,
     "plans.update": lambda req, d: {"ok": True, "plan": update_plan_fields(d, str(req.get("id") or req.get("planId") or ""), req.get("updates") if isinstance(req.get("updates"), dict) else req, expected_revision=_req_expected_revision(req))},
@@ -696,4 +758,5 @@ PLAN_OP_HANDLERS: dict[str, Any] = {
     "plans.step": lambda req, d: {"ok": True, "plan": update_step(d, str(req.get("id") or req.get("planId") or ""), str(req.get("stepId") or req.get("step_id") or ""), str(req.get("status") or ""), note=str(req.get("note") or ""), job_id=str(req.get("jobId") or req.get("job_id") or ""))},
     "plans.expand_scope": lambda req, d: {"ok": True, "plan": expand_plan_scope(d, str(req.get("id") or req.get("planId") or ""), list(req.get("paths") or []))},
     "plans.check_dirty": lambda req, d: check_workspace_dirty(d, str(req.get("projectId") or req.get("project_id") or "")),
+    "plans.cancel_wait": _native_plans_cancel_wait,
 }
